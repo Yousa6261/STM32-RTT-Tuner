@@ -21,7 +21,7 @@ static uint8_t s_waveform_buf_ch1[RTT_WAVEFORM_DEFAULT_BUF_SIZE];
 
 /**
  * @brief VOFA+ JustFloat 协议固定 4 字节尾帧标记
- * 说明: VOFA+ 规定帧尾为单精度浮点 NaN (IEEE 754: 0x7F800000)，在 ARM Cortex-M (小端) 下存储为 00 00 80 7F
+ * 说明: VOFA+ 规定帧尾为 IEEE 754 单精度正无穷 +Infinity (0x7F800000)，在 ARM Cortex-M (小端) 下存储为 00 00 80 7F
  */
 static const uint8_t s_justfloat_tail[4] = { 0x00, 0x00, 0x80, 0x7F };
 
@@ -72,10 +72,10 @@ int RTT_Send_JustFloat(uint8_t channel, const float *data, uint8_t count) {
 
     /* 
      * 原子打包缓冲区:
-     * 16 路 float 占用 64 字节，加 4 字节尾帧共 68 字节，放在栈上开销极小。
+     * 使用 uint32_t 数组保证 4 字节自然对齐，16 路 float 加 4 字节尾帧共 68 字节，放在栈上开销极小。
      * 目的: 将多路 float 和尾帧拼成一个完整连续包后一次性写入 RTT，彻底防止帧被拆解破坏。
      */
-    uint8_t frame_buf[RTT_WAVEFORM_MAX_CHANNELS * sizeof(float) + 4];
+    uint32_t frame_words[RTT_WAVEFORM_MAX_CHANNELS + 1];
     uint8_t send_count = (count > RTT_WAVEFORM_MAX_CHANNELS) ? RTT_WAVEFORM_MAX_CHANNELS : count;
     size_t payload_bytes = send_count * sizeof(float);
     size_t total_bytes = payload_bytes + 4;
@@ -102,13 +102,20 @@ int RTT_Send_JustFloat(uint8_t channel, const float *data, uint8_t count) {
 #endif
 
     /* 1. 内存拷贝单精度浮点数据 (硬件直接小端对齐，零 CPU 转换耗时) */
-    memcpy(frame_buf, data, payload_bytes);
+    memcpy(frame_words, data, payload_bytes);
+
+    /* 若业务浮点出现除零产生 +Inf (0x7F800000)，字节流与 JustFloat 帧尾完全一致会引发假帧尾失步，原地替换为 qNaN */
+    for (uint8_t i = 0u; i < send_count; i++) {
+        if (frame_words[i] == 0x7F800000u) {
+            frame_words[i] = 0x7FC00000u;
+        }
+    }
 
     /* 2. 追加标准 4 字节 JustFloat 帧尾 (00 00 80 7F) */
-    memcpy(frame_buf + payload_bytes, s_justfloat_tail, 4);
+    memcpy(&frame_words[send_count], s_justfloat_tail, 4u);
 
     /* 3. 单次原子写入 RTT 对应通道环形缓冲区 */
-    return (int)SEGGER_RTT_Write((unsigned)channel, frame_buf, (unsigned)total_bytes);
+    return (int)SEGGER_RTT_Write((unsigned)channel, frame_words, (unsigned)total_bytes);
 }
 
 int RTT_Send_JustFloat_2Ch(float ch1, float ch2) {

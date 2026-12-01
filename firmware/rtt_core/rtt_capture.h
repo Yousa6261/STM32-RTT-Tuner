@@ -117,6 +117,16 @@ void RTT_Capture_Arm(void);
 void RTT_Capture_Force(void);
 void RTT_Capture_Stop(void);
 
+/**
+ * @brief 故障黑匣子模式 (Continuous Circular Pre-Trigger Recorder):
+ *   - RTT_Capture_ArmBlackbox(): 启动连续环形覆写值守 (屏蔽常规边沿/自动超时触发, 持续记录最新 N 个周期)
+ *   - RTT_Capture_FaultTrip():   在过流(OCP)/过压(OVP)/堵转等故障中断或保护分支中调用, 立即冻结环形缓冲
+ *                                并标记为待发送 (即使控制中断随后被关停, 主循环 Poll 也会完整上送故障前波形)
+ */
+void RTT_Capture_ArmBlackbox(void);
+void RTT_Capture_FaultTrip(void);
+#define RTT_CAPTURE_FAULT_TRIP()  RTT_Capture_FaultTrip()
+
 /** @brief CRC16-CCITT (0x1021, 初值 0xFFFF), 导出供测试使用 */
 uint16_t RTT_Capture_Crc16(const uint8_t *p, uint32_t n, uint16_t crc);
 

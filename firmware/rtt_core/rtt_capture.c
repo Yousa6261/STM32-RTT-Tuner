@@ -68,7 +68,7 @@ static bool     s_inited;
 /* ---------------------------------------------------------------- 运行状态 (中断与主循环共享) */
 static volatile uint32_t s_state = RTT_CAP_IDLE;
 static volatile uint32_t s_wr, s_count, s_post_left, s_trig_idx, s_pre_valid, s_since_arm, s_div_cnt;
-static volatile uint8_t  s_force, s_forced;
+static volatile uint8_t  s_force, s_forced, s_blackbox;
 static float             s_prev_f;
 static int32_t           s_prev_i;
 
@@ -191,8 +191,21 @@ void RTT_Capture_Arm(void) {
     if (!s_inited || s_depth < 2u) return;
     s_state = RTT_CAP_IDLE;            /* 先让中断停写, 再复位计数 */
     CAP_BARRIER();
+    recompute_layout();
     s_wr = 0u; s_count = 0u; s_since_arm = 0u; s_div_cnt = 0u;
-    s_force = 0u; s_forced = 0u; s_pre_valid = 0u;
+    s_force = 0u; s_forced = 0u; s_pre_valid = 0u; s_blackbox = 0u;
+    s_have_data = false;
+    CAP_BARRIER();
+    s_state = RTT_CAP_ARMED;
+}
+
+void RTT_Capture_ArmBlackbox(void) {
+    if (!s_inited || s_depth < 2u) return;
+    s_state = RTT_CAP_IDLE;
+    CAP_BARRIER();
+    recompute_layout();
+    s_wr = 0u; s_count = 0u; s_since_arm = 0u; s_div_cnt = 0u;
+    s_force = 0u; s_forced = 0u; s_pre_valid = 0u; s_blackbox = 1u;
     s_have_data = false;
     CAP_BARRIER();
     s_state = RTT_CAP_ARMED;
@@ -200,6 +213,24 @@ void RTT_Capture_Arm(void) {
 
 void RTT_Capture_Force(void) {
     if (s_state == RTT_CAP_ARMED) s_force = 1u;
+}
+
+void RTT_Capture_FaultTrip(void) {
+    uint32_t st = s_state;
+    if (!s_inited || (st != RTT_CAP_ARMED && st != RTT_CAP_TRIGGERED)) return;
+    s_state = RTT_CAP_IDLE;            /* 立即冻结环形缓冲, 防止后续覆盖 */
+    CAP_BARRIER();
+    uint32_t cnt = s_count;
+    if (cnt == 0u) return;
+    uint32_t w = s_wr;
+    s_trig_idx = (w == 0u) ? (s_depth - 1u) : (w - 1u);
+    s_pre_valid = cnt - 1u;
+    s_post_total = 1u;
+    s_post_left = 0u;
+    s_forced = 2u;                     /* 2 = 故障黑匣子立即锁存 (100% 故障前历史) */
+    s_blackbox = 0u;
+    CAP_BARRIER();
+    s_state = RTT_CAP_DONE;
 }
 
 int RTT_Capture_Config(uint8_t trig_ch, rtt_cap_edge_t edge, float level, uint8_t pre_percent,
@@ -240,7 +271,7 @@ int RTT_Capture_Config(uint8_t trig_ch, rtt_cap_edge_t edge, float level, uint8_
         CONV x = (CONV)v[s_trig_ch];                                                       \
         uint32_t cnt = s_count;                                                            \
         bool hit = false;                                                                  \
-        if (cnt >= s_pre && cnt > 0u) {                                                    \
+        if (!s_blackbox && cnt >= s_pre && cnt > 0u) {                                    \
             bool up = (PREV < LEVEL) && (x >= LEVEL);                                      \
             bool dn = (PREV > LEVEL) && (x <= LEVEL);                                      \
             hit = (s_edge == RTT_CAP_EDGE_RISE) ? up : (s_edge == RTT_CAP_EDGE_FALL) ? dn : (up || dn); \
@@ -346,7 +377,7 @@ static void begin_send(void) {
 void RTT_Capture_Poll(void) {
     if (!s_inited) return;
     uint32_t st = s_state;
-    if (st == RTT_CAP_ARMED && s_run == RTT_CAP_RUN_AUTO && s_since_arm >= s_auto_calls && s_count >= s_pre) {
+    if (st == RTT_CAP_ARMED && !s_blackbox && s_run == RTT_CAP_RUN_AUTO && s_since_arm >= s_auto_calls && s_count >= s_pre) {
         s_force = 1u;   /* 自动模式: 预触发区填满且超时仍未触发 -> 强制触发 (保证每次采集长度一致) */
     }
     if (st == RTT_CAP_DONE) {
@@ -364,8 +395,8 @@ void RTT_Capture_Poll(void) {
         } else {
             if (!send_end()) { s_full++; return; }
             s_sent_caps++;
-            if (s_run == RTT_CAP_RUN_SINGLE) {
-                s_state = RTT_CAP_IDLE;                     /* 数据保留, 可 $CAP:READ 重发 */
+            if (s_run == RTT_CAP_RUN_SINGLE || s_forced == 2u) {
+                s_state = RTT_CAP_IDLE;                     /* 单次或故障黑匣子: 数据保留, 可 $CAP:READ 重发 */
             } else {
                 RTT_Capture_Arm();                          /* 常规/自动: 立即重新布防 */
             }
@@ -416,11 +447,21 @@ bool RTT_Capture_Command(char *cmd) {
     }
     if (strcmp(c, "INFO") == 0) { reply_info(); return true; }
     if (strcmp(c, "STAT") == 0) { reply_stat(); return true; }
-    if ((strcmp(c, "ARM") == 0 || strcmp(c, "FORCE") == 0) && RTT_Capture_Busy()) {
+    if ((strcmp(c, "ARM") == 0 || strcmp(c, "FORCE") == 0 || strcmp(c, "BLACKBOX") == 0 || strcmp(c, "TRIP") == 0) && RTT_Capture_Busy()) {
         SEGGER_RTT_printf(RTT_PARAM_CHANNEL, "$ACK:ERR:CAP:BUSY\n");   /* 传输中: 不打断, 先 STOP */
         return true;
     }
     if (strcmp(c, "ARM") == 0)  { RTT_Capture_Arm(); SEGGER_RTT_printf(RTT_PARAM_CHANNEL, "$ACK:CAP:ARMED\n"); return true; }
+    if (strcmp(c, "BLACKBOX") == 0) {
+        RTT_Capture_ArmBlackbox();
+        SEGGER_RTT_printf(RTT_PARAM_CHANNEL, "$ACK:CAP:BLACKBOX\n");
+        return true;
+    }
+    if (strcmp(c, "TRIP") == 0) {
+        RTT_Capture_FaultTrip();
+        SEGGER_RTT_printf(RTT_PARAM_CHANNEL, "$ACK:CAP:TRIPPED\n");
+        return true;
+    }
     if (strcmp(c, "FORCE") == 0) {
         if (s_state != RTT_CAP_ARMED) RTT_Capture_Arm();
         RTT_Capture_Force();

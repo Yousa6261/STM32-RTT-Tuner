@@ -29,5 +29,6 @@ captures/
 recordings/
 dist/
 runtime/
+vscode-extension/backend/
 TESTs/hw/shots/
 *.log

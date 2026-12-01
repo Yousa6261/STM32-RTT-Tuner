@@ -64,7 +64,8 @@ const sandbox = {
 function findIn(root, id) { for (const c of root.children) { if (c.id === id) return c; const r = findIn(c, id); if (r) return r; } return null; }
 const fn = new Function(...Object.keys(sandbox), code + `
 return { setupParamBindings, setupSliderModeToggle, setSliderSendMode, syncSliderModeEnabled, renderDynamicParams, handleParamMeta,
-         setAuto: v => { autoSyncEnabled = v; }, mode: () => sliderSendMode, dynamicRows };`);
+         setAuto: v => { autoSyncEnabled = v; }, mode: () => sliderSendMode, dynamicRows,
+         dynamicGroups, initialParamValues, extractParamGroupPrefix, sendBatchParamUpdates, snapshotCurrentAsDefaults, resetParamsToDefaults };`);
 const m = fn(...Object.values(sandbox));
 const advance = ms => { const end = clock + ms; for (;;) { timers.sort((a, b) => a.at - b.at); const t = timers[0]; if (!t || t.at > end) break; timers.shift(); clock = t.at; t.fn(); } clock = end; };
 const drag = (slider, values, dt = 16) => { values.forEach((v, k) => { if (k) advance(dt); slider.value = String(v); slider.fire('input'); }); };
@@ -162,6 +163,42 @@ const meta = { name: 'max_current', type_code: 1, min: 0, max: 1, val: 0 };
 sandbox.dynamicParams.set('max_current', meta);
 m.renderDynamicParams();
 check('dynamic: known keys are not duplicated as dynamic rows', dyn.children.length === 2);
+
+// ---------------------------------------------------------------- v1.2 robotics: prefix grouping + reset defaults + chunked $SET
+check('prefix: lqr_k[0] -> lqr_k, chassis.vx_kp -> chassis, leg_kp -> leg',
+  m.extractParamGroupPrefix('lqr_k[0]') === 'lqr_k' &&
+  m.extractParamGroupPrefix('chassis.vx_kp') === 'chassis' &&
+  m.extractParamGroupPrefix('leg_kp') === 'leg' &&
+  m.extractParamGroupPrefix('<img src=x>') === '');
+
+m.handleParamMeta({ name: 'lqr_k[0]', type_code: 0, min: -100, max: 100, val: 10.5 });
+m.handleParamMeta({ name: 'lqr_k[1]', type_code: 0, min: -100, max: 100, val: 20.5 });
+m.handleParamMeta({ name: 'lqr_k[2]', type_code: 0, min: -100, max: 100, val: 30.5 });
+const lqrGrp = m.dynamicGroups.get('lqr_k');
+check('dynamic: 3 lqr_k[*] params auto-group into collapsible .param-group',
+  Boolean(lqrGrp) && lqrGrp.body.children.length === 3 && lqrGrp.countEl.textContent === '(3 项)',
+  lqrGrp && { n: lqrGrp.body.children.length, txt: lqrGrp.countEl.textContent });
+lqrGrp.header.fire('click');
+check('dynamic: clicking group header toggles collapsed state', lqrGrp.collapsed === true && lqrGrp.wrap.classList.contains('collapsed'));
+lqrGrp.header.fire('click');
+check('dynamic: clicking group header again expands group', lqrGrp.collapsed === false && !lqrGrp.wrap.classList.contains('collapsed'));
+
+// 修改参数值并一键恢复初始参数
+sent.length = 0;
+m.dynamicRows.get('lqr_k[0]').input.value = '99.9';
+m.dynamicRows.get('lqr_k[2]').input.value = '-55.0';
+const restored = m.resetParamsToDefaults(['lqr_k[0]', 'lqr_k[1]', 'lqr_k[2]']);
+check('resetParamsToDefaults restores only modified params in group',
+  restored === 2 && sent.length === 1 && sent[0].s === '$SET:lqr_k[0]=10.5,lqr_k[2]=30.5',
+  { restored, sent });
+
+// 分块 $SET 防 256B MCU 接收缓冲溢出 (20 项长参数自动拆分每条 <= 180 字节)
+sent.length = 0;
+const bigPairs = Array.from({ length: 20 }, (_, i) => `wheel_leg_lqr_k[${i}]=${(i * 1.25).toFixed(2)}`);
+const chunks = m.sendBatchParamUpdates(bigPairs);
+check('sendBatchParamUpdates chunks 20 long params into <= 180B lines',
+  chunks >= 3 && sent.length === chunks && sent.every(x => x.s.startsWith('$SET:') && x.s.length <= 180),
+  { chunks, lens: sent.map(x => x.s.length) });
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

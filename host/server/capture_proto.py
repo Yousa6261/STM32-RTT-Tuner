@@ -64,8 +64,8 @@ def parse_header(p: bytes) -> dict:
         offset.append(off)
         names.append(p[o + 8:o + 8 + name_len].split(b"\0", 1)[0].decode("utf-8", "replace") or f"CH{i}")
     return dict(version=ver, nch=nch, fmt=fmt, trig_ch=trig_ch, edge=edge, run=run, pre_pct=pre_pct,
-                forced=bool(forced), cap_id=cap_id, fs=fs, div=div, total=total, trig_index=trig_index,
-                level=level, depth=depth, scale=scale, offset=offset, names=names)
+                forced=forced if forced > 1 else bool(forced), cap_id=cap_id, fs=fs, div=div, total=total,
+                trig_index=trig_index, level=level, depth=depth, scale=scale, offset=offset, names=names)
 
 
 class CaptureDecoder:
@@ -220,7 +220,7 @@ def encode_capture(cap_id: int, fs: float, channels: List[List[float]], names: L
     nch, n = len(channels), len(channels[0])
     scale = scale or [1.0] * nch
     offset = offset or [0.0] * nch
-    hdr = bytes([1, nch, fmt, trig_ch, edge, run, pre_pct, 1 if forced else 0])
+    hdr = bytes([1, nch, fmt, trig_ch, edge, run, pre_pct, int(forced) & 0xFF])
     hdr += struct.pack("<HHfIIIfI", cap_id & 0xFFFF, 0, fs, div, n, trig_index, level, depth or n)
     for i in range(nch):
         nm = names[i].encode("utf-8")[:name_len - 1]

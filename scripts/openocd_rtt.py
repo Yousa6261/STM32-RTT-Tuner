@@ -96,9 +96,17 @@ def build_cmd(chip: dict, probe: str, khz: int, poll_ms, ch2: bool, openocd_base
     else:
         iface = ["-f", "interface/cmsis-dap.cfg"]
     base = openocd_base if openocd_base is not None else ["openocd"]
+    if chip["openocd_target"] == "stm32h7x":
+        alt_ram, alt_sz = (("0x20000000", "0x20000")
+                           if str(chip["ram_base"]).lower().startswith("0x24")
+                           else ("0x24000000", "0x40000"))
+        rtt_start_cmd = (f"set _r [capture {{catch {{rtt start}}}}]; "
+                         f"if {{[string match *No* $_r]}} {{ rtt setup {alt_ram} {alt_sz} {{SEGGER RTT}}; rtt start }}")
+    else:
+        rtt_start_cmd = "rtt start"
     cmd = [*base, *iface, "-c", "transport select swd",
            "-f", f"target/{chip['openocd_target']}.cfg", "-c", f"adapter speed {khz}", "-c", "init",
-           "-c", f"rtt setup {chip['ram_base']} {chip['rtt_scan_size']} {{SEGGER RTT}}", "-c", "rtt start",
+           "-c", f"rtt setup {chip['ram_base']} {chip['rtt_scan_size']} {{SEGGER RTT}}", "-c", rtt_start_cmd,
            "-c", "rtt server start 19021 0", "-c", "rtt server start 19022 1"]
     if ch2:
         cmd += ["-c", "rtt server start 19023 2"]

@@ -56,10 +56,18 @@ class MockCapture:
             return [self.info()]
         if c == "STAT":
             return ["$ACK:CAP:STAT:profile=off\n", f"$ACK:CAP:STAT2:state={self.state},caps={self.cap_id},full=0,id={self.cap_id}\n"]
-        if c in ("ARM", "FORCE"):
+        if c in ("ARM", "FORCE", "BLACKBOX", "TRIP"):
             if self.state == 4:
                 return ["$ACK:ERR:CAP:BUSY\n"]
             self.state = 1
+            if c == "BLACKBOX":
+                self.force = False
+                self.due = None
+                return ["$ACK:CAP:BLACKBOX\n"]
+            if c == "TRIP":
+                self.force = 2
+                self.due = time.monotonic() + 0.1
+                return ["$ACK:CAP:TRIPPED\n"]
             self.force = c == "FORCE"
             self.due = time.monotonic() + TRANSFER_S
             return ["$ACK:CAP:ARMED\n" if c == "ARM" else "$ACK:CAP:FORCED\n"]

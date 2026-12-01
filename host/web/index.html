@@ -279,7 +279,14 @@
             <span class="card-icon">📋</span>
             <h3>单片机动态自注册参数表</h3>
           </div>
-          <span class="badge-count" id="dynamic-param-count">已同步 0 项</span>
+          <div class="wave-toolbar">
+            <button id="btn-snapshot-params" class="btn btn-xs btn-secondary" title="将当前页面上的所有参数值保存为新的默认基准，供后续一键恢复">📌 设为基准</button>
+            <button id="btn-reset-default-params" class="btn btn-xs btn-secondary" title="将改动过的参数一键恢复为开机初始值（或最近一次基准快照），自动分块下发防止超长丢包">↺ 恢复初始</button>
+            <button id="btn-export-c-header" class="btn btn-xs btn-highlight" title="将当前所有同步参数的最新值导出为 rtt_tuned_params.h C 头文件，可直接放入 STM32 工程固化">💾 导出 .h 头文件</button>
+            <button id="btn-export-param-json" class="btn btn-xs btn-secondary" title="将当前参数保存为 JSON 配方文件">📤 导出配方</button>
+            <label class="btn btn-xs btn-secondary cap-import" title="加载 JSON 参数配方并一键下发到单片机">📥 导入配方<input id="input-import-param-json" type="file" accept=".json,application/json" hidden></label>
+            <span class="badge-count" id="dynamic-param-count">已同步 0 项</span>
+          </div>
         </div>
         <div id="dynamic-params-container" class="param-grid">
           <div class="empty-hint">点击顶部的【刷新全部】或连接单片机后自动获取所有注册变量...</div>
@@ -442,6 +449,8 @@
         <label>超时 ms <input id="cap-auto" class="custom-input cap-num" type="number" min="1" value="200"></label>
         <button id="btn-cap-arm" class="btn btn-xs btn-highlight" title="下发配置并布防">布防</button>
         <button id="btn-cap-force" class="btn btn-xs btn-secondary" title="立即触发">强制</button>
+        <button id="btn-cap-blackbox" class="btn btn-xs btn-secondary" title="故障黑匣子值守 ($CAP:BLACKBOX)：屏蔽常规边沿触发，持续循环记录最新波形，等待固件 RTT_CAPTURE_FAULT_TRIP() 或点击【故障锁存】">🛡️ 黑匣子值守</button>
+        <button id="btn-cap-trip" class="btn btn-xs btn-secondary" title="立即锁存故障黑匣子 ($CAP:TRIP)：冻结当前环形缓冲并上送 100% 故障前历史波形">⚡ 故障锁存</button>
         <button id="btn-cap-stop" class="btn btn-xs btn-secondary">停止</button>
         <button id="btn-cap-read" class="btn btn-xs btn-secondary" title="单次模式下重传上一次采集 (传输出错时使用)">重传</button>
         <button id="btn-cap-info" class="btn btn-xs btn-secondary" title="查询固件采集能力与中断耗时">信息</button>
@@ -469,6 +478,11 @@
           <label>调节带 <select id="step-band" class="custom-select wave-select"><option value="0.02" selected>±2%</option><option value="0.05">±5%</option></select></label>
           <label>平滑点数 <input id="step-smooth" class="custom-input cap-num" type="number" min="1" value="1"></label>
           <button id="btn-step-run" class="btn btn-xs btn-highlight">分析</button>
+          <span class="cap-sep"></span>
+          <label title="自动下发初值 → 布防 Ch2 → 延时预触发 → 自动下发终值阶跃">激励参数 <select id="step-exp-param" class="custom-select wave-select"><option value="">(等待同步参数)</option></select></label>
+          <label>初值 <input id="step-exp-from" class="custom-input cap-num" type="number" step="any" value="0"></label>
+          <label>终值 <input id="step-exp-to" class="custom-input cap-num" type="number" step="any" value="10"></label>
+          <button id="btn-step-exp" class="btn btn-xs btn-highlight" title="一键执行：下发初值 → 自动计算边沿/电平并布防 Ch2 → 下发终值阶跃 → 自动算出超调/上升时间/纹波">🚀 一键阶跃实验</button>
         </div>
         <div id="step-result" class="cap-result">采集后自动分析（参考通道中需有一次阶跃）。</div>
       </div>

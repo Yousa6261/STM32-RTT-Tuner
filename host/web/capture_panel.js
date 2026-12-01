@@ -166,10 +166,12 @@
     if (typeof document === 'undefined') return;
     const ids = [
       'cap-status', 'cap-progress', 'cap-ch', 'cap-edge', 'cap-level', 'cap-pre',
-      'cap-div', 'cap-run', 'cap-auto', 'btn-cap-arm', 'btn-cap-force', 'btn-cap-stop',
+      'cap-div', 'cap-run', 'cap-auto', 'btn-cap-arm', 'btn-cap-force',
+      'btn-cap-blackbox', 'btn-cap-trip', 'btn-cap-stop',
       'btn-cap-read', 'btn-cap-info', 'cap-history', 'btn-cap-csv', 'btn-cap-json',
       'cap-import', 'cap-legend', 'capCanvas', 'cap-cursor',
       'step-ref', 'step-y', 'step-rise', 'step-band', 'step-smooth', 'btn-step-run', 'step-result',
+      'step-exp-param', 'step-exp-from', 'step-exp-to', 'btn-step-exp',
       'fft-ch', 'fft-win', 'fft-scale', 'fft-range', 'fft-fmax', 'fft-f1', 'fftCanvas', 'fft-result',
       'stft-ch', 'stft-win', 'stft-ovl', 'stft-range', 'stftCanvas', 'stft-result'
     ];
@@ -197,6 +199,18 @@
       });
     }
     if (els['btn-cap-force']) els['btn-cap-force'].addEventListener('click', () => sendRtt('$CAP:FORCE'));
+    if (els['btn-cap-blackbox']) {
+      els['btn-cap-blackbox'].addEventListener('click', () => {
+        sendRtt('$CAP:BLACKBOX');
+        logTerm('system', '🛡️ 已开启故障黑匣子连续环形值守 ($CAP:BLACKBOX)，等待故障中断锁存...');
+      });
+    }
+    if (els['btn-cap-trip']) {
+      els['btn-cap-trip'].addEventListener('click', () => {
+        sendRtt('$CAP:TRIP');
+        logTerm('system', '⚡ 已发送故障黑匣子立即锁存指令 ($CAP:TRIP)');
+      });
+    }
     if (els['btn-cap-stop']) els['btn-cap-stop'].addEventListener('click', () => sendRtt('$CAP:STOP'));
     if (els['btn-cap-read']) els['btn-cap-read'].addEventListener('click', () => sendRtt('$CAP:READ'));
     if (els['btn-cap-info']) {
@@ -254,6 +268,19 @@
 
     // 分析控件变更自动重算
     if (els['btn-step-run']) els['btn-step-run'].addEventListener('click', () => { runStepAnalysis(); drawCaptureCanvas(); });
+    if (els['btn-step-exp']) els['btn-step-exp'].addEventListener('click', runAutoStepExperiment);
+    if (els['step-exp-param']) {
+      els['step-exp-param'].addEventListener('change', () => {
+        const p = (state.params || []).find(x => x.name === els['step-exp-param'].value);
+        if (p && els['step-exp-from'] && els['step-exp-to']) {
+          const cur = Number(p.val) || 0;
+          els['step-exp-from'].value = String(cur);
+          const hi = Number(p.max);
+          const defTo = cur === 0 ? (Number.isFinite(hi) && hi > 0 ? Math.min(10, hi * 0.5) : 10) : cur * 1.5;
+          els['step-exp-to'].value = String(Number(defTo.toPrecision(4)));
+        }
+      });
+    }
     ['step-ref', 'step-y', 'step-rise', 'step-band', 'step-smooth'].forEach(id => {
       if (els[id]) els[id].addEventListener('change', () => { runStepAnalysis(); drawCaptureCanvas(); });
     });
@@ -363,6 +390,10 @@
       logTerm('ack-ok', `[Ch2 STAT2] state=${parsed.state}, 已完成=${parsed.trig_cnt}, 满缓冲重试=${parsed.tx_drop}, id=${parsed.cap_id}`);
     } else if (parsed.kind === 'ARM' || parsed.kind === 'ARMED') {
       if (badge) badge.textContent = '已布防 (等待触发...)';
+    } else if (parsed.kind === 'BLACKBOX') {
+      if (badge) badge.textContent = '🛡️ 黑匣子值守中 (环形记录故障前历史...)';
+    } else if (parsed.kind === 'TRIP' || parsed.kind === 'TRIPPED') {
+      if (badge) badge.textContent = '⚡ 故障黑匣子已锁存，正在回传故障前波形...';
     } else if (parsed.kind === 'FORCE' || parsed.kind === 'FORCED') {
       if (badge) badge.textContent = '已强制触发，等待数据回传...';
     } else if (parsed.kind === 'STOP' || parsed.kind === 'STOPPED') {
@@ -391,6 +422,7 @@
       fmt: raw.fmt !== undefined ? raw.fmt : 0,
       fmt_name: raw.fmt_name || (raw.fmt === 1 ? 'i16' : 'f32'),
       flags: Number(raw.flags) || 0,
+      forced: Number(raw.forced) || 0,
       trig_index: trigIdx,
       trigger_index: trigIdx,
       trig_ch: trigCh,
@@ -744,17 +776,19 @@
       c.stroke();
     }
 
-    // 触发位置竖线 (黄色虚线)
+    // 触发位置竖线 (黄色虚线; 若为故障黑匣子锁存则高亮标示 FAULT TRIP)
     if (cap.trigger_index >= s0 && cap.trigger_index < s1) {
       const tx = xOfIdx(cap.trigger_index);
-      c.strokeStyle = TH.trigger;
-      c.lineWidth = 1.2;
+      const isFault = cap.forced === 2;
+      c.strokeStyle = isFault ? TH.peak : TH.trigger;
+      c.lineWidth = isFault ? 1.8 : 1.2;
       c.setLineDash([4, 4]);
       c.beginPath(); c.moveTo(tx, 0); c.lineTo(tx, h); c.stroke();
       c.setLineDash([]);
-      c.fillStyle = TH.trigger;
+      c.fillStyle = isFault ? TH.peak : TH.trigger;
       c.font = '11px monospace';
-      c.fillText('T=0 (Trig)', Math.min(w - 70, tx + 4), 14);
+      const lbl = isFault ? '⚡ FAULT TRIP (T=0)' : 'T=0 (Trig)';
+      c.fillText(lbl, Math.max(4, Math.min(w - 130, tx + 4)), 14);
     }
 
     // 若当前在阶跃响应页且有分析结果，叠加阶跃特征点 (峰值点 & 调节时间线)
@@ -858,12 +892,22 @@
 
     const ref = cap.channels[Math.min(cap.nch - 1, Math.max(0, refIdx))];
     const y = cap.channels[Math.min(cap.nch - 1, Math.max(0, yIdx))];
-    const res = A.stepResponse(y, cap.sample_hz, {
+    let res = A.stepResponse(y, cap.sample_hz, {
       ref,
       rise: [riseParts[0] || 0.1, riseParts[1] || 0.9],
       band: settleBand || 0.02,
       smooth
     });
+    // 若参考通道无理想方波跳变 (如单通道自身阶跃或按触发点对齐的采集), 自动回退以 trigger_index 作为阶跃起点
+    if (!res.ok && cap.trigger_index > 1 && cap.trigger_index < cap.total - 4) {
+      res = A.stepResponse(y, cap.sample_hz, {
+        ref: refIdx !== yIdx ? ref : null,
+        stepIndex: cap.trigger_index,
+        rise: [riseParts[0] || 0.1, riseParts[1] || 0.9],
+        band: settleBand || 0.02,
+        smooth
+      });
+    }
     state.lastStepResult = res;
 
     if (!res.ok) {
@@ -872,6 +916,9 @@
     }
 
     const fmtMs = s => (typeof s === 'number' && Number.isFinite(s)) ? `${(s * 1000).toFixed(3)} ms` : '未收敛/越界';
+    const osAbsStr = (typeof res.overshootAbs === 'number' && Number.isFinite(res.overshootAbs))
+      ? ` (绝对过冲 +${Number(res.overshootAbs.toPrecision(4))})`
+      : '';
     const items = [
       {
         label: '阶跃激励 / 稳态响应',
@@ -894,8 +941,8 @@
         sub: `峰值下标 #${res.marks.peak}`
       },
       {
-        label: '超调量 σ%',
-        value: `${res.overshootPct.toFixed(2)} %`,
+        label: '超调量 σ% / 过冲峰值',
+        value: `${res.overshootPct.toFixed(2)} %${osAbsStr}`,
         sub: res.overshootPct > 25 ? '超调偏大 (可适当减小 Kp 或增大 Kd)' : '阻尼良好',
         highlight: true
       },
@@ -912,6 +959,12 @@
           : ''
       },
       {
+        label: '稳态纹波 Vpp / Vrms (电源/FOC)',
+        value: `Vpp = ${Number((res.rippleVpp || 0).toPrecision(4))}`,
+        sub: `Vrms = ${Number((res.rippleRms || 0).toPrecision(4))} · 下冲 ${(res.undershootPct || 0).toFixed(2)}%`,
+        highlight: true
+      },
+      {
         label: '等效二阶模型估计',
         value: res.zeta !== null ? `ζ ≈ ${res.zeta.toFixed(3)}` : '无明显超调 (ζ ≥ 1)',
         sub: res.wn !== null ? `ωn ≈ ${res.wn.toFixed(1)} rad/s (fn ≈ ${(res.wn / (2 * Math.PI)).toFixed(1)} Hz)` : '一阶或过阻尼响应'
@@ -919,6 +972,69 @@
     ];
     renderMetricsTable(box, items);
     return res;
+  }
+
+  function onParamsUpdated(paramsList) {
+    state.params = Array.isArray(paramsList) ? paramsList : [];
+    const sel = els['step-exp-param'];
+    if (!sel) return;
+    const prev = sel.value;
+    sel.textContent = '';
+    if (!state.params.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '(等待同步参数)';
+      sel.appendChild(opt);
+      return;
+    }
+    const preferred = ['target_speed', 'v_ref', 'i_ref', 'g_amp', 'ref'];
+    let chosen = prev;
+    if (!state.params.some(p => p.name === chosen)) {
+      const hit = state.params.find(p => preferred.includes(p.name));
+      chosen = hit ? hit.name : state.params[0].name;
+    }
+    state.params.forEach(p => {
+      const opt = document.createElement('option');
+      opt.value = p.name;
+      opt.textContent = `${p.name} (当前=${p.val})`;
+      sel.appendChild(opt);
+    });
+    sel.value = chosen;
+  }
+
+  function runAutoStepExperiment() {
+    const paramSel = els['step-exp-param'];
+    const param = paramSel && paramSel.value ? paramSel.value : 'g_amp';
+    const fromVal = els['step-exp-from'] ? Number(els['step-exp-from'].value) : 0;
+    const toVal = els['step-exp-to'] ? Number(els['step-exp-to'].value) : 10;
+    if (!Number.isFinite(fromVal) || !Number.isFinite(toVal) || fromVal === toVal) {
+      logTerm('ack-err', '⚠️ 一键阶跃实验: 初值与终值必须为不同有限数值');
+      return;
+    }
+    const edge = toVal > fromVal ? 'rise' : 'fall';
+    const midLevel = Number(((fromVal + toVal) * 0.5).toPrecision(5));
+    const trigCh = els['cap-ch'] ? (Number(els['cap-ch'].value) | 0) : 0;
+    const prePct = els['cap-pre'] ? (Number(els['cap-pre'].value) | 0) : 25;
+    const div = els['cap-div'] ? (Number(els['cap-div'].value) | 0) : 1;
+    if (els['cap-edge']) els['cap-edge'].value = edge;
+    if (els['cap-level']) els['cap-level'].value = String(midLevel);
+    if (els['cap-run']) els['cap-run'].value = 'single';
+
+    const depth = (state.fwInfo && Number(state.fwInfo.depth)) || 1365;
+    const baseHz = (state.fwInfo && Number(state.fwInfo.base_hz)) || 500;
+    const preWaitMs = Math.max(200, Math.min(3000, Math.ceil(((depth * (prePct / 100) * div) / Math.max(1, baseHz)) * 1000) + 120));
+
+    logTerm('system', `🚀 [一键阶跃实验] 1/3 设定初值 ${param}=${fromVal} 并布防 Ch2 (触发电平=${midLevel}, 边沿=${edge}, 预触发等待=${preWaitMs}ms)...`);
+    sendRtt(`$SET:${param}=${fromVal}`);
+    setTimeout(() => {
+      const cfgCmd = buildCfgCommand({ ch: trigCh, edge, level: midLevel, pre: prePct, div, mode: 'single', auto_ms: 500 });
+      sendRtt(cfgCmd);
+      sendRtt('$CAP:ARM');
+      setTimeout(() => {
+        logTerm('system', `🚀 [一键阶跃实验] 2/3 预触发已就绪，下发阶跃激励 ${param}=${toVal}...`);
+        sendRtt(`$SET:${param}=${toVal}`);
+      }, preWaitMs);
+    }, 250);
   }
 
   function getRangeSlice(arr, trigIdx, mode) {
@@ -1186,6 +1302,12 @@
   // =========================================================================
 
   function triggerDownload(content, filename, mime) {
+    try {
+      if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'rtt_export_file', filename, content, mime }, '*');
+        return;
+      }
+    } catch (_) {}
     if (typeof document === 'undefined') return;
     const blob = new Blob([content], { type: mime });
     const a = document.createElement('a');
@@ -1231,6 +1353,8 @@
     onStatus,
     onAck,
     onCapture,
+    onParamsUpdated,
+    runAutoStepExperiment,
     importCh1Snapshot,
     clearHistory,
     onThemeChange,

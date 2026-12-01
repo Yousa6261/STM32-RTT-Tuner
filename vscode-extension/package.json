@@ -1,0 +1,283 @@
+{
+  "name": "stm32-rtt-tuner-companion",
+  "displayName": "STM32 RTT Tuner & Scope (高速示波与实时调参伴侣)",
+  "description": "面向 STM32 与机器人电控（全向轮/轮腿/FOC/数字电源）：支持 FreeRTOS 与 C/C++，右键变量一键在线调参/加入多通道示波、参数分组折叠与一键恢复默认、一键编译热烧录重连、免重编 Keil Watch、HardFault 源码行定位与 H7 DMA 内存透视",
+  "version": "1.2.0",
+  "publisher": "yousa6261",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "homepage": "https://github.com/Yousa6261/STM32-RTT-Tuner",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Yousa6261/STM32-RTT-Tuner.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Yousa6261/STM32-RTT-Tuner/issues"
+  },
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Debuggers",
+    "Other"
+  ],
+  "keywords": [
+    "stm32",
+    "rtt",
+    "segger",
+    "freertos",
+    "robomaster",
+    "robotics",
+    "lqr",
+    "wheel-leg",
+    "omnidirectional",
+    "daplink",
+    "stlink",
+    "keil",
+    "cmake",
+    "pid",
+    "foc",
+    "digital-power",
+    "oscilloscope"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onDebug",
+    "onView:stm32-rtt-tuner.sidebarView"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "stm32-rtt-tuner-container",
+          "title": "STM32 RTT 调参与 Keil 替代工具箱",
+          "icon": "media/activity-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "stm32-rtt-tuner-container": [
+        {
+          "id": "stm32-rtt-tuner.sidebarView",
+          "name": "快捷功能台 (点击直接执行)"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "stm32-rtt-tuner.smartAction",
+        "title": "RTT Tuner: 智能主入口 (自动诊断/接入/打开面板)",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "stm32-rtt-tuner.exposeVariable",
+        "title": "⚡ [RTT] 暴露此变量为实时可调参数",
+        "icon": "$(symbol-variable)"
+      },
+      {
+        "command": "stm32-rtt-tuner.addToWaveform",
+        "title": "📈 [RTT] 自动识别变量类型并加入波形查看",
+        "icon": "$(graph-line)"
+      },
+      {
+        "command": "stm32-rtt-tuner.manageWaveform",
+        "title": "📈 [RTT] 管理/清空已加入的波形通道与采样率",
+        "icon": "$(list-selection)"
+      },
+      {
+        "command": "stm32-rtt-tuner.liveWatchVariable",
+        "title": "🔍 [RTT] 免重编直接读写此全局变量 (Keil Watch)",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "stm32-rtt-tuner.decorateMemorySection",
+        "title": "🛡️ [RTT] 移入 H7 DMA 安全内存段 (AXI SRAM / D2) 或 ITCM",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "stm32-rtt-tuner.addToCmake",
+        "title": "📁 [RTT] 加入 CMake 编译与头文件路径 (替代 Keil 魔术棒)",
+        "icon": "$(new-file)"
+      },
+      {
+        "command": "stm32-rtt-tuner.buildFlashReconnect",
+        "title": "🔨 [RTT] 一键编译 + 热烧录 + 自动重连 (Alt+B)",
+        "icon": "$(flame)"
+      },
+      {
+        "command": "stm32-rtt-tuner.analyzeMemory",
+        "title": "📊 [RTT] 查看 Flash / H7 多区 RAM 内存透视与 DMA 体检",
+        "icon": "$(pie-chart)"
+      },
+      {
+        "command": "stm32-rtt-tuner.diagnoseHardFault",
+        "title": "🚨 [RTT] 一键 HardFault 死机现场诊断 (定位崩溃源码行)",
+        "icon": "$(bug)"
+      },
+      {
+        "command": "stm32-rtt-tuner.openPanel",
+        "title": "📊 [RTT] 打开内嵌实时调参 & 示波器面板",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "stm32-rtt-tuner.syncCore",
+        "title": "🚀 [RTT] 一键接入当前 STM32 工程 (rtt_core + CMake + main.c)",
+        "icon": "$(repo-sync)"
+      },
+      {
+        "command": "stm32-rtt-tuner.attachDebugger",
+        "title": "⚡ [RTT] 零冲突挂载当前 OpenOCD / 调试会话",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "stm32-rtt-tuner.showMenu",
+        "title": "🛠️ [RTT] 打开全部功能快捷菜单",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "stm32-rtt-tuner.checkEnvironment",
+        "title": "🩺 [RTT] 一键检测本机环境 (Python / OpenOCD / GCC)",
+        "icon": "$(heart)"
+      },
+      {
+        "command": "stm32-rtt-tuner.openWalkthrough",
+        "title": "📖 [RTT] 打开三步图文上手向导",
+        "icon": "$(mortar-board)"
+      },
+      {
+        "command": "stm32-rtt-tuner.openBrowser",
+        "title": "🌐 [RTT] 在外部浏览器中打开调参台",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "stm32-rtt-tuner.copyMcpConfig",
+        "title": "🤖 [RTT] 复制 Antigravity MCP 配置",
+        "icon": "$(hubot)"
+      },
+      {
+        "command": "stm32-rtt-tuner.stopServer",
+        "title": "⏹️ [RTT] 停止后台 RTT 桥接网关",
+        "icon": "$(debug-stop)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "stm32-rtt-tuner.buildFlashReconnect",
+        "key": "alt+b"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "stm32-rtt-tuner.exposeVariable",
+          "when": "editorTextFocus",
+          "group": "navigation@1"
+        },
+        {
+          "command": "stm32-rtt-tuner.addToWaveform",
+          "when": "editorTextFocus",
+          "group": "navigation@2"
+        },
+        {
+          "command": "stm32-rtt-tuner.liveWatchVariable",
+          "when": "editorTextFocus",
+          "group": "navigation@3"
+        },
+        {
+          "command": "stm32-rtt-tuner.decorateMemorySection",
+          "when": "editorTextFocus",
+          "group": "navigation@4"
+        },
+        {
+          "command": "stm32-rtt-tuner.addToCmake",
+          "when": "editorTextFocus",
+          "group": "navigation@5"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "stm32-rtt-tuner.addToCmake",
+          "group": "navigation@1"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "stm32-rtt-tuner.buildFlashReconnect",
+          "group": "navigation@1"
+        },
+        {
+          "command": "stm32-rtt-tuner.openPanel",
+          "group": "navigation@2"
+        },
+        {
+          "command": "stm32-rtt-tuner.showMenu",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "walkthroughs": [
+      {
+        "id": "stm32-rtt-tuner.walkthrough",
+        "title": "STM32 RTT 实时调参与示波器 · 三步上手",
+        "description": "零配置将任意 STM32 工程接入高速 RTT 示波、在线调参与阶跃响应分析",
+        "steps": [
+          {
+            "id": "step1-integrate",
+            "title": "1. 一键接入当前 STM32 工程",
+            "description": "自动同步 rtt_core、配置 CMakeLists.txt 并在 main.c 的 USER CODE 块织入初始化代码。\n[🚀 一键接入当前工程](command:stm32-rtt-tuner.syncCore)",
+            "media": {
+              "markdown": "walkthrough/step1.md"
+            }
+          },
+          {
+            "id": "step2-expose",
+            "title": "2. 右键变量 → 暴露为实时可调参数",
+            "description": "在 main.c 中将光标放在任意全局变量上，右键选择「⚡ [RTT] 暴露此变量为实时可调参数」。\n[🎯 暴露当前光标处变量](command:stm32-rtt-tuner.exposeVariable)",
+            "media": {
+              "markdown": "walkthrough/step2.md"
+            }
+          },
+          {
+            "id": "step3-panel",
+            "title": "3. 按 Alt+B 编译热烧录或打开示波面板",
+            "description": "按 Alt+B 一键编译烧录并自动挂载 OpenOCD，在右侧面板做阶跃实验并一键固化回 Core/Inc/rtt_tuned_params.h。\n[📊 打开内嵌调参示波面板](command:stm32-rtt-tuner.openPanel)",
+            "media": {
+              "markdown": "walkthrough/step3.md"
+            }
+          }
+        ]
+      }
+    ],
+    "configuration": {
+      "title": "STM32 RTT Tuner",
+      "properties": {
+        "stm32RttTuner.rootPath": {
+          "type": "string",
+          "default": "",
+          "description": "留空即自动探测（优先使用插件内置或关联的后端目录，无需手动配置）"
+        },
+        "stm32RttTuner.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "留空即自动探测（自动寻找内置 runtime/python 或系统/Conda Python 3，跳过 WindowsApps 假别名）"
+        },
+        "stm32RttTuner.port": {
+          "type": "number",
+          "default": 8765,
+          "description": "RTT Web 桥接网关监听端口 (默认 8765)"
+        },
+        "stm32RttTuner.autoAttachOnDebug": {
+          "type": "boolean",
+          "default": true,
+          "description": "当在 VS Code 中按 F5 启动调试 (EmberProbe / Cortex-Debug) 时，自动解析 ELF 中的 _SEGGER_RTT 地址并零冲突挂载 RTT 端口"
+        },
+        "stm32RttTuner.openPanelOnDebug": {
+          "type": "boolean",
+          "default": true,
+          "description": "当在 VS Code 中按 F5 启动调试时，自动在右侧分屏打开 RTT 示波与调参面板"
+        }
+      }
+    }
+  }
+}

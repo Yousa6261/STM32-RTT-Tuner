@@ -1544,3 +1544,60 @@ body {
   border-color: var(--accent-red, #f85149) !important;
   cursor: help;
 }
+
+/* ================= v1.2 机器人电控参数前缀分组折叠 ================= */
+.param-group {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background-color: rgba(255, 255, 255, 0.015);
+  overflow: hidden;
+}
+.param-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background-color: var(--bg-tertiary);
+  border-bottom: 1px solid var(--border-color);
+  cursor: pointer;
+  user-select: none;
+}
+.param-group.collapsed .param-group-header {
+  border-bottom: none;
+}
+.param-group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent-blue-bright);
+  font-family: var(--font-mono);
+}
+.param-group-arrow {
+  display: inline-block;
+  width: 12px;
+  text-align: center;
+  color: var(--text-muted);
+}
+.param-group-count {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+.param-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+}
+.param-group.collapsed .param-group-body {
+  display: none;
+}
+[data-theme="light"] .param-group {
+  background-color: #fafbfc;
+}
+[data-theme="light"] .param-group-header {
+  background-color: #f0f3f6;
+}

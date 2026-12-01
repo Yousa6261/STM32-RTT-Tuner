@@ -1,6 +1,15 @@
-# STM32-RTT-Tuner — STM32 SEGGER RTT 实时调参与高速波形分析工具链 (v3.2)
+﻿# STM32-RTT-Tuner — STM32 SEGGER RTT 实时调参、高速示波与机器人电控开发伴侣 (v1.2 / v3.3)
 
-基于 SWD 调试器（有线/无线 **ST-Link**、**DAP-Link**、**WCH-Link**、**J-Link**）的 **SEGGER RTT 三通道物理隔离架构**，无需占用串口（UART），在单片机全速运行时实现 **零阻塞网页实时调参 + 多通道低延迟波形（兼容 VOFA+）+ 10~100 kHz 中断内片上触发示波与 FFT/阶跃分析**。
+基于 SWD 调试器（有线/无线 **DAP-Link**、**ST-Link**、**WCH-Link**、**J-Link**）的 **SEGGER RTT 三通道物理隔离架构**，无需占用串口（UART），在单片机全速运行时实现 **零阻塞网页实时调参 + 多通道低延迟波形（兼容 VOFA+）+ 10~100 kHz 中断内片上触发示波与 FFT/阶跃分析**。现已提供 **VS Code 伴侣插件（支持 FreeRTOS / C++ / 右键一键加波形）** 与 **Windows 免环境便携绿色包（适合 Keil / CLion 队友）**。
+
+> 🤖 **全向轮 / 轮腿机器人电控 3 分钟上手**：[`docs/ROBOTICS_QUICKSTART.md`](docs/ROBOTICS_QUICKSTART.md) · 🚀 **打包与发布到 GitHub / VS Code 商店指南**：[`docs/PUBLISH_GUIDE.md`](docs/PUBLISH_GUIDE.md)
+
+---
+
+## 快速选择安装方式
+
+- **VS Code 用户（CMake / EIDE / STM32 插件）**：在 [Releases](https://github.com/Yousa6261/STM32-RTT-Tuner/releases) 下载 `stm32-rtt-tuner-companion-1.2.0.vsix`（~300 KB），从 VSIX 安装即可使用 **一键接入（自动适配 FreeRTOS & C++）**、**右键变量自动识别类型加入示波器**、**分组折叠调参 & 一键恢复初始值**、**`Alt+B` 热烧录**、**免重编 Keil Watch** 与 **HardFault 源码行定位**。
+- **Keil MDK / CLion / 无 Python 环境电脑**：下载 `STM32-RTT-Tuner-v1.2.0-Windows-Portable.zip`（~15 MB，内置免安装 Python 3.12 + OpenOCD 0.12 + `.vsix` 一键安装器），解压双击 `RTT_Tuner.exe` 即可连接板卡或零硬件体验 Mock 仿真。
 
 ---
 
@@ -23,7 +32,7 @@
 | `host/server/` | **Python 异步网关** (`rtt_bridge.py`、`capture_proto.py`、`mock_capture.py`)：零第三方必选依赖（仅需 Python 3.8+ 标准库） |
 | `host/web/` | **浏览器前端控制台** (`index.html`、`app.js`、`wave_core.js`、`analysis.js`、`capture_panel.js`、`chips.json`) |
 | `scripts/` | `openocd_rtt.py` / `run_openocd.bat`（自动搜索全盘 RAM 定位 `_SEGGER_RTT` 控制块）、`sync_to_project.py`（固件库一键同步/部署脚本） |
-| `TESTs/` | 自动化回归测试套件（`python TESTs/run_all.py`，共 22 个测试套件）与硬件端到端测试（`TESTs/hw/`） |
+| `TESTs/` | 自动化回归测试套件（`python TESTs/run_all.py`，共 23 个测试套件）与硬件端到端测试（`TESTs/hw/`） |
 | `docs/` | 协议规范 [`CAPTURE_PROTOCOL.md`](docs/CAPTURE_PROTOCOL.md)、排障指南 [`TROUBLESHOOTING_AND_SOLUTION_GUIDE.md`](docs/TROUBLESHOOTING_AND_SOLUTION_GUIDE.md)、更新日志 [`MODIFICATION_LOG.md`](docs/MODIFICATION_LOG.md) |
 
 ---
@@ -129,6 +138,8 @@ int main(void)
 }
 ```
 
+> **GCC / STM32CubeIDE / CubeMX-CMake 工程必读**：`newlib-nano` 默认不带浮点 `printf`，不加链接选项时网页上的 float 参数值会显示为**空**（`$ACK:PARAM:g_amp=:0::`）。请在链接选项加 `-u _printf_float`，CMake 写法：`target_link_options(${CMAKE_PROJECT_NAME} PRIVATE -u _printf_float)`。Keil 使用标准 C 库（不勾选 MicroLIB）无此问题。
+
 ### 4. 不同芯片的 RAM 占用与注意要点
 
 所有缓冲区大小均使用 `#ifndef` 保护，无需修改库源码，直接在编译器全局宏（如 Keil `Options for Target -> C/C++ -> Define`）中按需覆盖即可：
@@ -181,7 +192,31 @@ int main(void)
 
 ---
 
-## 四、常见问题排查 (FAQ)
+## 四、在 VS Code 里「打断点调试 + RTT 调参/波形」同时使用
+
+调试插件（如 [EmberProbe](https://github.com/BakeSheep/EmberProbe-MCU-Flash-Debug)、Cortex-Debug 等）按 F5 时会自己启动 OpenOCD 并占用探头，此时本工具**不要再自己启动 OpenOCD**。OpenOCD 在调试模式下同时开着 Tcl RPC 端口，用 `rtt_attach.py` 通过它动态开启 RTT 服务即可（零第三方依赖）：
+
+```bat
+:: 1) VS Code 里按 F5 启动调试（可停在 main）
+:: 2) 开启 RTT (自动探测 openocd 的 Tcl 端口; 从 ELF 读取 _SEGGER_RTT 精确地址)
+python scripts\rtt_attach.py --elf build\Debug\your_app.elf
+:: 3) 网页【连接方式】选「TCP 直连」(19021 / 19022 / 19023)，或 VOFA+ 连 127.0.0.1:19022
+:: 关闭: python scripts\rtt_attach.py --stop
+```
+
+实测（STM32H723 + DAPLink/CMSIS-DAP，GDB 调试会话进行中）：3 路波形约 **490~550 fps**；网页 `$SET` 修改的变量可触发 GDB **数据观察点**；断点暂停期间流中断、恢复后自动继续且调参依然有效。注意：
+
+- 命中断点期间 CPU 暂停，RTT 无新数据属正常现象（`$SET` 的 ACK 要等恢复运行后才返回）。
+- **不要在热点代码上设「条件断点」**：GDB 每次命中都要停一次、在宿主机判断条件，数据流会被拖慢到 ~10 fps；请用观察点、日志点或固件内的 `if` 判断。
+- 不要用 `--scan` 范围扫描：复位后 RAM 里残留的旧数据可能含 `SEGGER RTT` 字符串被误认为控制块，建议始终用 `--elf`。
+- 调试期间请不要同时开启插件自带的高频变量采样，它与 RTT 共用同一个探头，会互相拖慢。
+- 命令行 `monitor rtt ...` 写进 `postLaunchCommands` **不可靠**（此时目标处于复位状态、RAM 未初始化），请使用 `rtt_attach.py`。
+
+详细实测记录见 [`docs/VSCODE_DEBUG_WITH_RTT.md`](docs/VSCODE_DEBUG_WITH_RTT.md)。
+
+---
+
+## 五、常见问题排查 (FAQ)
 
 1. **网页报错：`固件没有响应 $GET:ALL` 或看不到注册的变量？**
    - **最常见原因（调试器冲突）**：**Keil MDK 的 Debug 会话（或 STM32CubeProgrammer）与本工具的 OpenOCD 不能同时占用同一个 ST-Link / DAP-Link**。在 Keil 中编译并点击 `Download (F8)` 烧录后，请确保**退出 Keil 调试模式 (Stop Debug)**，再点击网页【连接目标】。
@@ -194,7 +229,7 @@ int main(void)
 
 ---
 
-## 五、运行自动化测试
+## 六、运行自动化测试
 
 ```bat
 python TESTs\run_all.py

@@ -33,6 +33,11 @@ function near(a, b, tol) { return Number.isFinite(a) && Math.abs(a - b) <= tol; 
 
   const err = CP.parseCapAck('$ACK:ERR:CAP:BUSY');
   check('ERR ok=false', err.ok === false && err.error === 'BUSY');
+
+  const bb = CP.parseCapAck('$ACK:CAP:BLACKBOX');
+  check('BLACKBOX ok', bb.ok === true && bb.kind === 'BLACKBOX');
+  const trip = CP.parseCapAck('$ACK:CAP:TRIPPED');
+  check('TRIPPED ok', trip.ok === true && trip.kind === 'TRIPPED');
 }
 
 // 2. buildCfgCommand 边界与格式化
@@ -88,7 +93,26 @@ function near(a, b, tol) { return Number.isFinite(a) && Math.abs(a - b) <= tol; 
   const sr = CP.runStepAnalysis();
   check('stepResponse ok', sr && sr.ok === true);
   check('stepResponse overshoot ~37.2%', near(sr.overshootPct, 37.23, 0.8), `got ${sr && sr.overshootPct}`);
+  check('stepResponse overshootAbs ~0.372', near(sr.overshootAbs, 0.3723, 0.01), `got ${sr && sr.overshootAbs}`);
   check('stepResponse zeta ~0.3', near(sr.zeta, 0.3, 0.02), `got ${sr && sr.zeta}`);
+
+  // 测试无参考阶跃通道时 (例如 ref 与 plant 选同一通道或恒定参考)，自动回退使用 cap.trigger_index 作为阶跃起点
+  const constRef = new Array(n).fill(1.0);
+  CP.onCapture({
+    cap_id: 420,
+    sample_hz: fsHz,
+    nch: 2,
+    fmt_name: 'f32',
+    trig_index: trigIdx,
+    forced: 2,
+    total: n,
+    names: ['const_ref', 'plant'],
+    channels: [constRef, plant]
+  });
+  check('blackbox forced=2 preserved', CP.state.current.forced === 2);
+  const srFallback = CP.runStepAnalysis();
+  check('stepResponse trigger_index fallback ok', srFallback && srFallback.ok === true && srFallback.stepIndex === trigIdx,
+    `got stepIndex=${srFallback && srFallback.stepIndex}`);
 
   // 切换到 sine 通道做 FFT (无 DOM 时默认 ch=0, 我们把 sine 放在 ch0 测一次无 DOM 分支)
   CP.onCapture({

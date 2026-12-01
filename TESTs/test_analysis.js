@@ -150,5 +150,35 @@ for (const [zeta, fn] of [[0.3, 50], [0.5, 20], [0.7, 100]]) {
   check('CSV header quoted, time relative to trigger, null -> empty', csv[0] === 'index,t_s,"a","b""x"' && csv[1].startsWith('0,-0.00100000') && csv[1].endsWith(',1,'), csv);
 }
 
+// ---- Phase P1: Digital Power / FOC metrics (overshootAbs, undershootPct, rippleVpp, rippleRms) + generateCHeader
+{
+  const fsr = 10000, n = 4000, pre = 500, wn = 2 * Math.PI * 40, zeta = 0.35;
+  const ref = Array.from({ length: n }, (_, k) => k >= pre ? 12.0 : 5.0);
+  const y = ref.map((_, k) => {
+    if (k < pre) return 5.0;
+    const t = (k - pre) / fsr;
+    const ripple = 0.05 * Math.sin(2 * Math.PI * 500 * t); // Vpp = 0.10V, Vrms = 0.05/sqrt(2) = 0.03535V
+    return 5.0 + 7.0 * step2(t, wn, zeta) + ripple;
+  });
+  const m = A.stepResponse(y, fsr, { ref });
+  check('P1 step: overshootAbs = overshootPct * |amplitude| / 100', m.ok && close(m.overshootAbs, m.overshootPct * Math.abs(m.amplitude) / 100, 1e-9), [m.overshootAbs, m.overshootPct]);
+  check('P1 step: undershootPct > 0 for underdamped second-order', m.undershootPct > 1.0 && m.undershootAbs > 0.07, [m.undershootPct, m.undershootAbs]);
+  check('P1 step: steady-state ripple Vpp ~ 0.10V & Vrms ~ 0.0354V', close(m.rippleVpp, 0.10, 0.005) && close(m.rippleRms, 0.05 / Math.SQRT2, 0.003), [m.rippleVpp, m.rippleRms]);
+
+  const hdr = A.generateCHeader([
+    { name: 'vout_kp', val: 1.25, type_code: 0, min: 0, max: 10 },
+    { name: 'pwm_deadtime_ns', val: 150, type_code: 1, min: 50, max: 500 },
+    { name: 'foc_enable', val: 1, type_code: 3, min: 0, max: 1 }
+  ], { prefix: 'RTT_TUNED_', target: 'STM32H723' });
+  check('P1 generateCHeader: header guard & macros & apply macro',
+    hdr.includes('#ifndef RTT_TUNED_PARAMS_H') &&
+    /RTT_TUNED_VOUT_KP\s+\(1\.25f\)/.test(hdr) &&
+    /RTT_TUNED_PWM_DEADTIME_NS\s+\(150\)/.test(hdr) &&
+    /RTT_TUNED_FOC_ENABLE\s+\(1\)/.test(hdr) &&
+    hdr.includes('#define RTT_APPLY_TUNED_PARAMS()') &&
+    hdr.includes('vout_kp = RTT_TUNED_VOUT_KP;'),
+    hdr);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

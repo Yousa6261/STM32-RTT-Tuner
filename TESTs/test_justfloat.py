@@ -79,6 +79,14 @@ out = d.feed(raw)
 check("fake tail inside data: no resync once locked", d.resync_count == 0, d.resync_count)
 check("fake tail inside data: values intact", all(close(o, frames[0]) for o in out[-30:]))
 
+# 5b. +Inf in payload must be sanitized to NaN so it never mimics JustFloat tail (00 00 80 7F)
+d = JustFloatDecoder()
+raw_inf = b"".join(encode_justfloat((1.0, float("inf"), 2.0)) for _ in range(20))
+out_inf = d.feed(raw_inf)
+check("+Inf payload sanitized: no resync and length=3",
+      len(out_inf) == 19 and d.resync_count == 0 and all(len(f) == 3 and math.isnan(f[1]) for f in out_inf),
+      (len(out_inf), d.resync_count))
+
 # 6. non-JustFloat data does not grow buffer unbounded
 d = JustFloatDecoder()
 for _ in range(200):

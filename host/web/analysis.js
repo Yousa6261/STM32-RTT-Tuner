@@ -288,6 +288,20 @@
     const i50 = crossing(z, 0.5, 1) ?? (z[0] >= 0.5 ? 0 : null);
     let pk = 0; for (let k = 1; k < z.length; k++) if (z[k] > z[pk]) pk = k;
     const overshoot = Math.max(0, (z[pk] - 1) * 100);
+    const overshootAbs = Math.max(0, z[pk] - 1) * Math.abs(A);
+    let dip = pk; for (let k = pk + 1; k < z.length; k++) if (z[k] < z[dip]) dip = k;
+    const undershootPct = pk > 0 ? Math.max(0, (1 - z[dip]) * 100) : 0;
+    const undershootAbs = pk > 0 ? Math.max(0, 1 - z[dip]) * Math.abs(A) : 0;
+    let tailMin = Infinity, tailMax = -Infinity, tailSq = 0;
+    for (let k = end - tail; k < end; k++) {
+      const v = yy[k];
+      if (v < tailMin) tailMin = v;
+      if (v > tailMax) tailMax = v;
+      const d = v - yf;
+      tailSq += d * d;
+    }
+    const rippleVpp = Number.isFinite(tailMax - tailMin) ? (tailMax - tailMin) : 0;
+    const rippleRms = Math.sqrt(tailSq / tail);
     let lastOut = -1;
     for (let k = 0; k < z.length; k++) if (Math.abs(z[k] - 1) > band) lastOut = k;
     const settled = lastOut < z.length - Math.max(2, Math.round(z.length * 0.05));
@@ -296,10 +310,12 @@
       ok: true, stepIndex: s, end, y0, yf, amplitude: A,
       delayTime: i50 !== null ? i50 / fs : null,
       riseTime: (iLo !== null && iHi !== null) ? (iHi - iLo) / fs : null,
-      peakTime: pk / fs, overshootPct: overshoot,
+      peakTime: pk / fs, overshootPct: overshoot, overshootAbs,
+      undershootPct, undershootAbs, rippleVpp, rippleRms,
       settlingTime: settleIdx !== null ? settleIdx / fs : null, settled,
       band, rise: [rlo, rhi], refFinal: null, steadyStateError: null, zeta: null, wn: null,
       marks: { lo: iLo !== null ? s + iLo : null, hi: iHi !== null ? s + iHi : null, peak: s + pk,
+               dip: dip > pk ? s + dip : null,
                settle: settleIdx !== null ? s + settleIdx : null, d50: i50 !== null ? s + i50 : null }
     };
     if (opts.ref) {
@@ -335,8 +351,73 @@
     return lines.join('\n') + '\n';
   }
 
+  /**
+   * 生成 C 头文件 rtt_tuned_params.h (调好即固化)。
+   * params: 数组或 Map/对象, 每项含 { name, val, type_code, min, max }
+   *   type_code: 0=float, 1=int32, 2=uint32, 3=bool
+   */
+  function generateCHeader(params, opts) {
+    opts = opts || {};
+    const list = Array.isArray(params)
+      ? params
+      : (params && typeof params.forEach === 'function')
+        ? (() => { const a = []; params.forEach(v => a.push(v)); return a; })()
+        : Object.values(params || {});
+    const valid = list.filter(p => p && typeof p.name === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(p.name));
+    const guard = opts.guard || 'RTT_TUNED_PARAMS_H';
+    const ts = opts.timestamp || new Date().toISOString();
+    const typeNames = { 0: 'float', 1: 'int32_t', 2: 'uint32_t', 3: 'bool' };
+    const fmtVal = (p) => {
+      const tc = Number(p.type_code) || 0;
+      const n = Number(p.val);
+      if (tc === 0) {
+        if (!Number.isFinite(n)) return '0.0f';
+        let s = String(n);
+        if (!s.includes('.') && !s.includes('e') && !s.includes('E')) s += '.0';
+        return s + 'f';
+      }
+      if (tc === 3) return (n ? '1' : '0');
+      if (tc === 2) return `${Math.max(0, Math.trunc(Number.isFinite(n) ? n : 0))}u`;
+      return `${Math.trunc(Number.isFinite(n) ? n : 0)}`;
+    };
+    const lines = [
+      '/**',
+      ' * @file    rtt_tuned_params.h',
+      ` * @brief   STM32 RTT 实时调参系统导出头文件 (生成时间: ${ts})`,
+      ' * @note    用法 1: 直接使用宏常量 RTT_TUNED_<NAME> 初始化变量',
+      ' *          用法 2: 在 main.c 初始化后调用 RTT_APPLY_TUNED_PARAMS() 一键覆盖全局变量',
+      ' */',
+      `#ifndef ${guard}`,
+      `#define ${guard}`,
+      '',
+      '/* ---- 1. 调定参数宏常量 ---- */'
+    ];
+    valid.forEach(p => {
+      const macro = 'RTT_TUNED_' + p.name.toUpperCase();
+      const tname = typeNames[p.type_code] || 'float';
+      const range = (p.min !== undefined && p.max !== undefined) ? `range [${p.min} .. ${p.max}]` : '';
+      lines.push(`#define ${macro.padEnd(28, ' ')} (${fmtVal(p)})  /* ${p.name} (${tname}) ${range} */`);
+    });
+    lines.push('');
+    lines.push('/* ---- 2. 一键应用调定值到同名全局变量 ---- */');
+    if (valid.length === 0) {
+      lines.push('#define RTT_APPLY_TUNED_PARAMS()  do { } while (0)');
+    } else {
+      lines.push('#define RTT_APPLY_TUNED_PARAMS()  do { \\');
+      valid.forEach(p => {
+        const macro = 'RTT_TUNED_' + p.name.toUpperCase();
+        lines.push(`    ${p.name} = ${macro}; \\`);
+      });
+      lines.push('} while (0)');
+    }
+    lines.push('');
+    lines.push(`#endif /* ${guard} */`);
+    lines.push('');
+    return lines.join('\n');
+  }
+
   const api = { nextPow2, fftInPlace, spectrum, findPeaks, toneAmplitude, thd, stft, movingAverage, detectStep, stepResponse,
-                fillGaps, captureToCsv, toCSV: captureToCsv, WINDOWS };
+                fillGaps, captureToCsv, toCSV: captureToCsv, generateCHeader, WINDOWS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.RTTAnalysis = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -47,13 +47,63 @@ from mock_capture import MockCapture      # noqa: E402
 
 
 def find_openocd_cmd() -> list:
-    """优先使用绿色包内置的 runtime/openocd, 其次使用系统 PATH 中的 openocd。"""
-    bundled = ROOT_DIR / "runtime" / "openocd" / "bin" / ("openocd.exe" if os.name == "nt" else "openocd")
-    scripts = ROOT_DIR / "runtime" / "openocd" / "openocd" / "scripts"
-    if bundled.exists():
-        # 使用相对路径 runtime/openocd/openocd/scripts (配合 cwd=ROOT_DIR),
-        # 彻底规避含中文/空格/括号路径下 OpenOCD JimTcl 解析 -s 路径失败的问题。
-        return [str(bundled), "-s", "runtime/openocd/openocd/scripts"] if scripts.exists() else [str(bundled)]
+    """优先使用内置 runtime/openocd，其次系统 PATH，再次自动探测 EmberProbe / EIDE / xPack / STM32CubeCLT 的 OpenOCD。"""
+    import glob as _glob
+    import shutil as _shutil
+
+    exe_name = "openocd.exe" if os.name == "nt" else "openocd"
+    # 1. 内置便携包 / 仓库根目录 runtime/openocd
+    for base in (ROOT_DIR, ROOT_DIR.parent.parent):
+        bundled = base / "runtime" / "openocd" / "bin" / exe_name
+        scripts = base / "runtime" / "openocd" / "openocd" / "scripts"
+        if bundled.exists():
+            # 使用相对于 cwd=ROOT_DIR 的纯 ASCII 相对路径，彻底规避含中文/空格/括号路径下 OpenOCD JimTcl 解析 -s 路径失败的问题。
+            if scripts.exists():
+                rel_scripts = os.path.relpath(scripts, ROOT_DIR).replace("\\", "/")
+                return [str(bundled), "-s", rel_scripts]
+            return [str(bundled)]
+
+    # 2. 系统 PATH
+    in_path = _shutil.which("openocd")
+    if in_path:
+        return [in_path]
+
+    # 3. 常见嵌入式插件与工具链自带 OpenOCD (EmberProbe / EIDE / xPack / STM32CubeCLT)
+    patterns = []
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "")
+        user_prof = os.environ.get("USERPROFILE", "")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if user_prof:
+            patterns.extend([
+                os.path.join(user_prof, "AppData", "Roaming", "Code", "User", "globalStorage",
+                             "bakesheep.emberprobe", "emberprobe", "openocd*", "bin", exe_name),
+                os.path.join(user_prof, "AppData", "Roaming", "Code", "User", "profiles", "*", "globalStorage",
+                             "bakesheep.emberprobe", "emberprobe", "openocd*", "bin", exe_name),
+                os.path.join(user_prof, ".eide", "tools", "openocd*", "bin", exe_name),
+            ])
+        if appdata:
+            patterns.extend([
+                os.path.join(appdata, "xPacks", "@xpack-dev-tools", "openocd", "*", ".content", "bin", exe_name),
+                os.path.join(appdata, "xPacks", "@xpack-dev-tools", "openocd", "*", "bin", exe_name),
+            ])
+        if local_app:
+            patterns.append(os.path.join(local_app, "stm32cube", "bundles", "openocd*", "*", "bin", exe_name))
+        patterns.extend([
+            r"C:\ST\STM32CubeCLT*\OpenOCD\bin\openocd.exe",
+            r"C:\OpenOCD*\bin\openocd.exe",
+        ])
+
+    for pat in patterns:
+        for hit in sorted(_glob.glob(pat), reverse=True):
+            hp = Path(hit)
+            if hp.is_file():
+                root = hp.parent.parent
+                for s_cand in (root / "openocd" / "scripts", root / "share" / "openocd" / "scripts", root / "scripts"):
+                    if s_cand.is_dir():
+                        return [str(hp), "-s", str(s_cand).replace("\\", "/")]
+                return [str(hp)]
+
     return ["openocd"]
 
 
@@ -144,9 +194,27 @@ def competing_tools() -> list:
 
 def diagnose_link(telnet_port: int = 4444) -> dict:
     """同步 (须在线程中调用): 检查 \"为什么固件没有响应\" —— 是否有别的调试工具在占用调试器, OpenOCD 看到的目标状态。
-    返回 {"tools": [...], "state": "running|halted|unknown|None", "link_fail": bool}"""
+    优先通过 OpenOCD Tcl RPC (6666 等端口, 兼容禁用 telnet_port 的 EmberProbe) 快速查询, 失败再回退 telnet 4444。
+    返回 {"tools": [...], "state": "running|halted|unknown|reset|None", "link_fail": bool, "rtt_found": bool}"""
     tools = competing_tools()
-    state, link_fail = None, False
+    state, link_fail, rtt_found = None, False, False
+    try:
+        scripts_dir = str(ROOT_DIR / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import rtt_attach
+        info = rtt_attach.inspect_openocd_target()
+        if info.get("ok"):
+            return {
+                "tools": tools,
+                "state": info.get("state"),
+                "link_fail": bool(info.get("link_fail")),
+                "rtt_found": bool(info.get("rtt_found")),
+                "fw_match": info.get("fw_match"),
+                "fw_detail": info.get("fw_detail", ""),
+            }
+    except Exception:
+        pass
     try:
         with socket.create_connection(("127.0.0.1", telnet_port), timeout=1.0) as s:
             s.settimeout(1.5)
@@ -155,9 +223,9 @@ def diagnose_link(telnet_port: int = 4444) -> dict:
             except OSError:
                 pass
             s.sendall(b"targets\n")
-            time.sleep(0.8)
+            time.sleep(0.5)
             txt = s.recv(8192).decode("ascii", "ignore").lower()
-            link_fail = "fail reading ctrl/stat" in txt
+            link_fail = ("fail reading ctrl/stat" in txt) or ("error connecting dp" in txt)
             for line in txt.splitlines():
                 if "cortex_m" in line:
                     for st in ("halted", "running", "unknown", "reset", "debug-running"):
@@ -166,19 +234,22 @@ def diagnose_link(telnet_port: int = 4444) -> dict:
                             break
     except OSError:
         pass
-    return {"tools": tools, "state": state, "link_fail": link_fail}
+    return {"tools": tools, "state": state, "link_fail": link_fail, "rtt_found": rtt_found}
 
 
 def format_link_diag(d: dict) -> str:
     parts = []
+    if d.get("fw_match") is False:
+        parts.append("芯片中正在运行的固件与当前工程编译出的 ELF 不一致 (" + str(d.get("fw_detail", "")) + ")。"
+                     "RTT 控制块地址与 EmberProbe 变量地址都取自 ELF, 固件不一致时会全部读错/读不到。请先重新烧录当前 ELF")
     if d.get("tools"):
         parts.append("检测到 " + "、".join(d["tools"]) + " 正在运行 —— 它们与 OpenOCD **不能同时占用同一个 ST-Link / 调试器** "
                      "(Keil 的调试会话还会把 CPU 停住)。请在 Keil 里点 Stop 退出调试 (只用它编译烧录即可) 或直接关闭这些工具, 然后在网页重新点【连接目标】")
-    if d.get("link_fail"):
-        parts.append("OpenOCD 报告 SWD 链路读取失败 (Fail reading CTRL/STAT): 调试器与芯片之间的通信已中断, "
+    if d.get("link_fail") or d.get("state") == "reset":
+        parts.append("OpenOCD 报告 SWD 链路读取失败 (Fail reading CTRL/STAT): 调试器与芯片之间的通信已中断或被其他进程抢占, "
                      "请关闭抢占调试器的软件、拔插调试器后重连, 并把 SWD 时钟降到 1MHz")
     elif d.get("state") in ("halted", "debug-running"):
-        parts.append("OpenOCD 看到目标处于【暂停】状态: CPU 被调试器/断点停住, 固件没有在运行。请让程序运行 (Keil 里点 Run, 或复位后不要进入调试)")
+        parts.append("OpenOCD 看到目标处于【暂停】状态: CPU 被调试器/断点停住 (例如 VS Code 按 F5 进入调试后默认停在 main 入口断点，此时 RTT 尚未初始化)。请在 VS Code 顶部调试栏按【F5 / ▶ 继续】让程序跑起来，面板将自动加载参数与波形")
     elif d.get("state") == "unknown":
         parts.append("OpenOCD 无法确定目标状态 (unknown): SWD 链路不稳定或被别的工具占用")
     return "；".join(parts)
@@ -218,6 +289,8 @@ def is_local_origin(origin: Optional[str], allow_lan: Optional[bool] = None) -> 
         import ipaddress
         from urllib.parse import urlsplit
         u = urlsplit(origin.strip())
+        if u.scheme == "vscode-webview":
+            return True
         if u.scheme not in ("http", "https"):
             return False
         host = (u.hostname or "").lower()
@@ -676,8 +749,9 @@ class JustFloatDecoder:
 
 
 def encode_justfloat(values) -> bytes:
-    """与固件 RTT_Send_JustFloat 相同的编码 (仿真模式与测试使用)"""
-    return struct.pack(f"<{len(values)}f", *values) + JustFloatDecoder.TAIL
+    """与固件 RTT_Send_JustFloat 相同的编码 (仿真模式与测试使用；将 +Inf 替换为 NaN 以防假帧尾失步)"""
+    safe_vals = [float("nan") if isinstance(v, float) and math.isinf(v) and v > 0 else v for v in values]
+    return struct.pack(f"<{len(safe_vals)}f", *safe_vals) + JustFloatDecoder.TAIL
 
 
 class RTTManager:
@@ -886,6 +960,13 @@ class RTTManager:
                         pending.extend(frames)
                         rate.add(now, len(frames))
                         self._forward_frames(frames)
+                        # 若连接时 CPU 正停在断点 (如 VS Code F5 停在 main, 首次 $GET:ALL 已超时),
+                        # 当用户点击继续运行后 Ch1 波形开始到达, 此时自动补发一次 $GET:ALL 同步参数列表
+                        if (frames and self._plist is not None and not self._plist["names"]
+                                and self._plist.get("warned") and not self._plist.get("auto_resynced")):
+                            self._plist["auto_resynced"] = True
+                            self._plist_retrying = True
+                            asyncio.create_task(self.send_rtt("$GET:ALL\n"))
                     if pending and now - t_flush >= self.WAVE_FLUSH_INTERVAL:
                         await self._flush_wave(pending, rate.fps(), dec)
                         pending, t_flush = [], now
@@ -995,17 +1076,60 @@ class RTTManager:
         self.ocd_log = deque(maxlen=200)
 
         def pump():
+            usb_err_cnt = 0
             try:
                 for raw in iter(proc.stdout.readline, b""):
-                    self.ocd_log.append(raw.decode("utf-8", "replace").rstrip())
+                    line = raw.decode("utf-8", "replace").rstrip()
+                    self.ocd_log.append(line)
+                    if ("error submitting USB write" in line
+                            or "LIBUSB_ERROR_NO_DEVICE" in line
+                            or "LIBUSB_ERROR_IO" in line):
+                        usb_err_cnt += 1
+                        if usb_err_cnt >= 3:
+                            try:
+                                proc.terminate()
+                            except Exception:
+                                pass
+                            break
             except (OSError, ValueError):
                 pass
         import threading
         self._ocd_drain = threading.Thread(target=pump, name="openocd-log", daemon=True)
         self._ocd_drain.start()
 
+    async def _try_tcl_attach_openocd(self, force: bool = False) -> Optional[str]:
+        """若本机已有调试器插件 (EmberProbe / Cortex-Debug 等) 启动的 openocd 在运行, 但尚未开启 19021 RTT 端口
+        (或 force=True 时 19021 已开启但未绑定到正确的 _SEGGER_RTT 地址),
+        自动通过其 Tcl RPC 端口注入 rtt setup / start / server start 19021~19023。成功返回说明字符串, 否则 None。"""
+        if not force and _is_port_open("127.0.0.1", 19021, timeout=0.2):
+            return None
+        if not await asyncio.to_thread(_openocd_process_running):
+            return None
+        try:
+            scripts_dir = str(ROOT_DIR / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import rtt_attach
+            chips = load_chips()
+            prof = chips.get(self.chip_id or "") or {}
+            scan_b = prof.get("ram_base") or self.openocd_ram or "0x20000000"
+            scan_s = prof.get("rtt_scan_size") or "0x20000"
+            ok, msg = await asyncio.to_thread(
+                rtt_attach.attach_running_openocd, None, scan_b, scan_s, None
+            )
+            if ok:
+                for _ in range(10):
+                    if _is_port_open("127.0.0.1", 19021, timeout=0.2):
+                        return msg
+                    await asyncio.sleep(0.1)
+        except Exception:
+            pass
+        return None
+
     async def _try_reuse_openocd(self, mode: str):
-        """19021 已有 OpenOCD 在监听 → 直接复用 (返回 (ok, msg)); 端口未监听返回 None。"""
+        """19021 已有 OpenOCD 在监听 (或通过 Tcl 自动挂载成功) → 直接复用 (返回 (ok, msg)); 端口未监听返回 None。
+        每次重连均通过 Tcl 端口刷新 _SEGGER_RTT 精确地址与 polling_interval, 防止重烧固件后控制块地址偏移导致无响应。"""
+        tcl_note = await self._try_tcl_attach_openocd(force=True)
         if not _is_port_open("127.0.0.1", 19021, timeout=0.5):
             return None
         try:
@@ -1019,8 +1143,10 @@ class RTTManager:
             self.reused = True
             self.rx_task = asyncio.create_task(self._telnet_rx_loop())
             self._start_ch1()
-            return True, ("检测到 19021 已有 OpenOCD RTT 服务 (一键启动脚本?), "
-                          "已自动复用现有连接 (避免双实例抢占调试器; 调试器类型以该 OpenOCD 窗口为准)")
+            if tcl_note:
+                return True, f"已自动接入 VS Code 调试会话的 OpenOCD ({tcl_note})"
+            return True, ("检测到 19021 已有 OpenOCD RTT 服务 (一键启动脚本 / 调试会话), "
+                          "已自动复用现有连接 (避免双实例抢占调试器; 调试器类型以该 OpenOCD 为准)")
         except Exception as e:
             return False, f"复用现有 OpenOCD 服务 (19021) 失败: {e}"
 
@@ -1049,6 +1175,8 @@ class RTTManager:
             return True, "已连接到内置虚拟 STM32 仿真器 (Mock Mode)"
 
         elif mode == "telnet":
+            if self.host in ("127.0.0.1", "localhost") and self.port == 19021 and not _is_port_open(self.host, self.port, timeout=0.2):
+                await self._try_tcl_attach_openocd()
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s.settimeout(3.0)
@@ -1132,6 +1260,16 @@ class RTTManager:
                 speed_khz = self.interface_speed
                 if mode == "auto" and resolved_mode == "daplink":
                     speed_khz = min(speed_khz, 1000)
+                # STM32H7 双 RAM 区域自动回退: Keil 默认将 _SEGGER_RTT 放在 AXI SRAM (0x24000000),
+                # 而 CubeMX CMake/GCC 默认放在 DTCMRAM (0x20000000)。若主区域未扫到控制块则自动回退另一区域。
+                if self.openocd_target == "stm32h7x":
+                    alt_ram, alt_sz = (("0x20000000", "0x20000")
+                                       if self.openocd_ram.lower().startswith("0x24")
+                                       else ("0x24000000", "0x40000"))
+                    rtt_start_expr = (f"set _r [capture {{catch {{rtt start}}}}]; "
+                                      f"if {{[string match *No* $_r]}} {{ rtt stop; rtt setup {alt_ram} {alt_sz} {{SEGGER RTT}}; rtt start }}")
+                else:
+                    rtt_start_expr = "rtt start"
                 cmd = [
                     *find_openocd_cmd(),
                     *iface_args,
@@ -1140,9 +1278,11 @@ class RTTManager:
                     "-f", f"target/{self.openocd_target}.cfg",
                     "-c", f"adapter speed {speed_khz}",
                     "-c", "init",
+                    # 若 init 未能成功枚举芯片 (如另一调试器进程正占用 USB), 立即退出, 绝不留僵尸进程霸占 6666/19021 端口
+                    "-c", "if {[string equal [[target current] curstate] reset]} { shutdown error }",
                     # 修复(B2b): RTT 扫描范围按芯片系列自适应, 防止越过 SRAM 边界触发 Bus Fault
                     "-c", f"rtt setup {self.openocd_ram} {self._rtt_scan_size()} {{SEGGER RTT}}",
-                    "-c", "rtt start",
+                    "-c", rtt_start_expr,
                     "-c", "rtt polling_interval 10",
                     "-c", "rtt server start 19021 0",
                     "-c", "rtt server start 19022 1",
@@ -1315,7 +1455,7 @@ class RTTManager:
                 await self._handle_received_line(rep)
             return True
 
-        elif self.mode in ("telnet", "stlink", "daplink") and self.socket:
+        elif self.mode in ("telnet", "stlink", "daplink", "auto") and self.socket:
             try:
                 # 安全修复 (H4a): socket 处于非阻塞模式，sendall 在发送缓冲区满时抛出
                 # BlockingIOError 会被误判为断线并拆除链路，改用事件循环的 sock_sendall
@@ -1492,8 +1632,10 @@ class RTTManager:
     def _plist_begin(self):
         # 内部重试发出的 $GET:ALL 标记为 retried, 用户手动刷新则重新计数
         retried = self._plist_retrying
+        auto_resynced = (self._plist or {}).get("auto_resynced", False) if retried else False
         self._plist_retrying = False
-        self._plist = {"names": set(), "expected": None, "retried": retried, "warned": False, "token": time.monotonic()}
+        self._plist = {"names": set(), "expected": None, "retried": retried, "warned": False,
+                       "auto_resynced": auto_resynced, "token": time.monotonic()}
         asyncio.get_running_loop().create_task(self._plist_watchdog(self._plist["token"]))
 
     async def _plist_watchdog(self, token: float):
@@ -1501,6 +1643,14 @@ class RTTManager:
         pl = self._plist
         if pl is None or pl["token"] != token or pl["expected"] is not None or pl["warned"] or not self.connected:
             return
+        # 若 0 个变量响应且是首次超时, 尝试通过 OpenOCD Tcl 端口用 ELF 里的精确 _SEGGER_RTT 地址重绑一次
+        # (解决 H7 CMake/GCC 工程将 _SEGGER_RTT 放在 DTCM 0x20000000 而旧 OpenOCD 只扫了 0x24000000 的情况)
+        if len(pl["names"]) == 0 and not pl["retried"] and self.mode in ("stlink", "daplink", "telnet", "auto"):
+            note = await self._try_tcl_attach_openocd(force=True)
+            if note and self.connected:
+                self._plist_retrying = True
+                await self.send_rtt("$GET:ALL\n")
+                return
         # 3 秒内没有收到 PARAM_LIST_END: 要么行被丢 (缓冲溢出), 要么固件没有集成调参模块
         await self._plist_warn(len(pl["names"]), None)
 
@@ -1539,6 +1689,40 @@ class RTTManager:
             msg = (f"变量列表不完整: {exp}, 网页只收到 {got} 个。原因通常是 Ch0 上行缓冲 (默认 1024 B) 装不下一次性输出的全部变量行, "
                    "溢出的行被固件丢弃。请更新固件 rtt_param_parser.c (v3.2 起分批输出), 或把 BUFFER_SIZE_UP 调大到 4096")
         await self.broadcast({"type": "param_sync_warn", "received": got, "expected": expected, "message": msg})
+        if got == 0 and expected is None and pl is not None and self.connected and self.mode in ("stlink", "daplink", "telnet", "auto"):
+            asyncio.create_task(self._auto_recover_after_halt(pl["token"]))
+
+    async def _auto_recover_after_halt(self, token: float):
+        """当用户在 VS Code 按 F5 进入调试且停在 main() 入口断点时, 首次 $GET:ALL 与 OpenOCD rtt start 均发生在
+        RTT_Param_Init() 之前 (_SEGGER_RTT 尚为全 0)。此协程在后台持续监测, 一旦用户点击继续运行 (Continue/F5),
+        自动通过 Tcl 重新执行 rtt start 并静默补发 $GET:ALL, 无需用户手动重连或刷新。"""
+        tries_after_run = 0
+        while (self.connected and self._plist is not None
+               and self._plist.get("token") == token and len(self._plist.get("names", ())) == 0):
+            # 2.5s 一次的只读探测, 避免在共享 OpenOCD 上与 EmberProbe 的变量采样抢 SWD 带宽
+            await asyncio.sleep(2.5)
+            if not self.connected or self._plist is None or len(self._plist.get("names", ())) > 0:
+                return
+            try:
+                d = await asyncio.to_thread(diagnose_link)
+            except Exception:
+                d = {}
+            if d.get("fw_match") is False:
+                return      # 固件与 ELF 不一致: 重试没有意义, 已在告警中提示用户重新烧录
+            st = d.get("state")
+            if st in ("halted", "debug-running"):
+                tries_after_run = 0
+                continue
+            tries_after_run += 1
+            if not d.get("rtt_found") and tries_after_run in (1, 3, 6):
+                await self._try_tcl_attach_openocd(force=True)
+            if self.socket:
+                try:
+                    self.socket.sendall(b"$GET:ALL\n")
+                except Exception:
+                    pass
+            if tries_after_run >= 8:
+                break
 
     async def _mock_telemetry_loop(self):
         tick = 0
@@ -1590,6 +1774,119 @@ class RTTManager:
 # HTTP 静态资源服务 & WebSocket 综合服务器
 # ============================================================================
 
+def _clean_c_wave_expr(expr: str) -> str:
+    """将 C 采样表达式还原为简洁可读的示波器通道名: (float)(acc_n) -> acc_n"""
+    e = expr.strip()
+    e = re.sub(r"^\(\s*(?:float|float32_t)\s*\)\s*", "", e).strip()
+    while e.startswith("(") and e.endswith(")"):
+        depth = 0
+        ok = True
+        for i in range(len(e) - 1):
+            if e[i] == "(":
+                depth += 1
+            elif e[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    ok = False
+                    break
+        if not ok:
+            break
+        e = e[1:-1].strip()
+    m_guard = re.match(r"^.+?\?\s*(?:\(\s*(?:float|float32_t)\s*\)\s*)?\(?([^():?]+)\)?\s*:\s*0\.0f$", e)
+    if m_guard:
+        e = m_guard.group(1).strip()
+    return e[:32]
+
+
+def _split_top_level_commas(s: str) -> list:
+    parts = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(s):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append(s[start:i])
+            start = i + 1
+    parts.append(s[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _extract_manual_justfloat_names(raw: str) -> list:
+    no_cmt = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", " ", raw)
+    m_jf = re.search(r"\bRTT_SEND_JUSTFLOAT\s*\(", no_cmt)
+    if not m_jf:
+        return []
+    pos = m_jf.end()
+    depth = 1
+    end = pos
+    while end < len(no_cmt) and depth > 0:
+        if no_cmt[end] == "(":
+            depth += 1
+        elif no_cmt[end] == ")":
+            depth -= 1
+        end += 1
+    if depth == 0:
+        arg_str = no_cmt[pos:end - 1]
+        return [_clean_c_wave_expr(a) for a in _split_top_level_commas(arg_str) if _clean_c_wave_expr(a)]
+    return []
+
+
+def scan_workspace_wave_channels(ws_dir: Optional[Path]) -> list:
+    """扫描活动 STM32 工程配置的 Ch1 波形通道名称列表 (优先读取 @RTT_WAVE_CONFIG, 回退解析手写 RTT_SEND_JUSTFLOAT)"""
+    if not ws_dir or not ws_dir.exists() or not ws_dir.is_dir():
+        return []
+    candidates = [
+        ws_dir / "Core" / "Src" / "main.c",
+        ws_dir / "Src" / "main.c",
+        ws_dir / "User" / "main.c",
+        ws_dir / "App" / "main.c",
+        ws_dir / "main.c",
+    ]
+    main_file = next((p for p in candidates if p.is_file()), None)
+    if main_file:
+        try:
+            raw = main_file.read_text(encoding="utf-8", errors="ignore")
+            m_cfg = re.search(r"/\*\s*@RTT_WAVE_CONFIG:\s*(\{[^\r\n]*?\})\s*\*/", raw)
+            if m_cfg:
+                cfg = json.loads(m_cfg.group(1))
+                chans = cfg.get("channels")
+                if isinstance(chans, list) and chans:
+                    return [
+                        str(c.get("label") or c.get("expr") or f"CH{i}").strip()[:32] or f"CH{i}"
+                        for i, c in enumerate(chans)
+                        if isinstance(c, dict)
+                    ]
+            in_main = _extract_manual_justfloat_names(raw)
+            if in_main:
+                return in_main
+        except Exception:
+            pass
+    # main.c 无波形配置时，遍历其他 .c 文件 (如中断回调源文件) 提取手写 RTT_SEND_JUSTFLOAT
+    skip_dirs = {"build", "Drivers", "Middlewares", "node_modules", ".git", ".vscode", ".agents", "cmake", "rtt_core", "mcu_firmware_template"}
+    base_parts = len(ws_dir.parts)
+    for root, dirs, files in os.walk(ws_dir):
+        if len(Path(root).parts) - base_parts >= 4:
+            dirs[:] = []
+        else:
+            dirs[:] = [d for d in sorted(dirs) if d not in skip_dirs and not d.startswith("_backup")]
+        for fn in sorted(files):
+            if not fn.lower().endswith((".c", ".cpp", ".cc", ".cxx")):
+                continue
+            p = Path(root) / fn
+            if main_file and p == main_file:
+                continue
+            try:
+                names = _extract_manual_justfloat_names(p.read_text(encoding="utf-8", errors="ignore"))
+                if names:
+                    return names
+            except Exception:
+                pass
+    return []
+
+
 class AppServer:
     def __init__(self, host: str = "127.0.0.1", port: int = 8765, vofa_port: int = 1347,
                  vofa_text_port: int = 1348):
@@ -1608,11 +1905,17 @@ class AppServer:
         self.rtt.wave_sink = self.broadcast_wave
         self.rtt.status_extra = self.vofa_status
         self._autoconn_busy = False
+        env_ws = os.environ.get("RTT_WORKSPACE_DIR", "").strip()
+        self.workspace_dir: Optional[Path] = Path(env_ws).resolve() if env_ws and Path(env_ws).is_dir() else None
 
     def vofa_status(self) -> dict:
         """VOFA+ 转发端口状态 (网页徽标显示端口与当前连接数, 用来确认\"转发\"是否真的生效)"""
-        return {"vofa": {"jf_port": self.vofa_port, "text_port": self.vofa_text_port,
-                         "jf_clients": len(self.jf_clients), "text_clients": len(self.vofa_clients)}}
+        return {
+            "vofa": {"jf_port": self.vofa_port, "text_port": self.vofa_text_port,
+                     "jf_clients": len(self.jf_clients), "text_clients": len(self.vofa_clients)},
+            "workspace": str(self.workspace_dir) if self.workspace_dir else None,
+            "wave_channels": scan_workspace_wave_channels(self.workspace_dir),
+        }
 
     async def _announce_vofa(self):
         try:
@@ -1848,6 +2151,7 @@ class AppServer:
                 pass
 
     async def serve_static_file(self, writer: asyncio.StreamWriter, req_path: str):
+        req_path = req_path.split('?', 1)[0].split('#', 1)[0]
         if req_path in ('/', '', '/index.html'):
             target_path = WEB_DIR / "index.html"
         else:
@@ -1942,8 +2246,21 @@ class AppServer:
                     "status": self.rtt.get_status()
                 })
 
-            elif action == "send_rtt":
-                raw = req.get("raw", "")
+            elif action == "prepare_external_debug":
+                # 当 VS Code 按下 F5 启动调试时, 若网关自己拉起了独立 openocd_proc, 立即释放 USB 调试器让给调试会话
+                if self.rtt.openocd_proc is not None:
+                    await self.rtt.disconnect()
+                    await self.broadcast({
+                        "type": "connect_result",
+                        "success": True,
+                        "message": "已让出 USB 调试器供 VS Code F5 调试会话使用，稍后将自动无损挂载...",
+                        "status": self.rtt.get_status()
+                    })
+
+            elif action in ("send_rtt", "send_raw"):
+                raw = req.get("raw") or req.get("payload") or ""
+                if raw and not raw.endswith("\n"):
+                    raw += "\n"
                 await self.rtt.send_rtt(raw)
 
             elif action == "ping":
@@ -1960,6 +2277,36 @@ class AppServer:
                     ws.wave_mode = None
                 await ws.send_json({"type": "wave_subscribed", "mode": ws.wave_mode or "json",
                                     "lan": ws.is_lan, "lan_max_frames": self.WAVE_LAN_MAX_FRAMES})
+
+            elif action == "set_workspace":
+                raw_path = str(req.get("path", "")).strip()
+                if raw_path:
+                    p = Path(raw_path).resolve()
+                    if p.exists() and p.is_dir():
+                        self.workspace_dir = p
+                        os.environ["RTT_WORKSPACE_DIR"] = str(p)
+                        await self.broadcast({
+                            "type": "workspace_updated",
+                            "workspace": str(p),
+                            "wave_channels": scan_workspace_wave_channels(p),
+                        })
+
+            elif action == "save_workspace_file":
+                fname = Path(str(req.get("filename", "")).strip()).name
+                content = str(req.get("content", ""))
+                ws_dir = self.workspace_dir
+                if ws_dir and ws_dir.exists() and fname and content:
+                    if fname.endswith(".h"):
+                        inc_dir = ws_dir / "Core" / "Inc"
+                        dest = (inc_dir / fname) if inc_dir.is_dir() else (ws_dir / fname)
+                    else:
+                        dest = ws_dir / fname
+                    dest.write_text(content, encoding="utf-8")
+                    await self.broadcast({
+                        "type": "workspace_file_saved",
+                        "filename": fname,
+                        "path": str(dest),
+                    })
 
         except Exception as e:
             await ws.send_json({"type": "error", "message": f"处理请求错误: {str(e)}"})

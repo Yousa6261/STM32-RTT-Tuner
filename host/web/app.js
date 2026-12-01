@@ -84,6 +84,7 @@
       autoSyncEnabled = e.target.checked;
       syncSliderModeEnabled();
     });
+    setupParamPersistence();
   }
 
   // v3.1 主题: 画布颜色取自 theme.js (CSS 变量无法用于 canvas); 未加载 theme.js 时使用深色默认值
@@ -294,6 +295,9 @@
             logTerminal('system', `✅ 参数列表同步完成 (共 ${msg.count} 个注册变量)`);
             if (els.dynamicCount) { els.dynamicCount.classList.remove('count-warn'); els.dynamicCount.title = ''; }
           }
+          if (window.RTTCapturePanel && typeof window.RTTCapturePanel.onParamsUpdated === 'function') {
+            window.RTTCapturePanel.onParamsUpdated(getParamsList());
+          }
           break;
 
         case 'param_sync_warn':
@@ -350,6 +354,15 @@
             window.RTTCapturePanel.onAck(msg);
           }
           break;
+
+        case 'workspace_file_saved':
+          logTerminal('ack-ok', `📂 已直接写入工程文件: ${msg.path}`);
+          break;
+
+        case 'workspace_updated':
+          logTerminal('system', `📁 已绑定 VS Code 活动工程: ${msg.workspace}`);
+          if (Array.isArray(msg.wave_channels)) applyWorkspaceWaveChannels(msg.wave_channels);
+          break;
       }
     } catch (e) {
       logTerminal('rx', rawText);
@@ -370,11 +383,15 @@
       els.btnConnect.classList.remove('disconnecting');
       els.btnConnect.querySelector('.btn-text').textContent = '连接目标';
       els.latencyVal.textContent = '-- ms';
+      if (typeof initialParamValues !== 'undefined') initialParamValues.clear();
     }
   }
 
   function updateConnectionStatus(status) {
     if (status.vofa) updateVofaBadge(status.vofa);
+    if (Array.isArray(status.wave_channels) && !(status.connected && status.mode === 'mock')) {
+      applyWorkspaceWaveChannels(status.wave_channels);
+    }
     if (status.connected) {
       const modeNames = {
         mock: '仿真模拟',
@@ -469,6 +486,9 @@
 
       // 同步输入框数值 (如果不是用户正在输入的)
       syncInputValue(param, msg.val);
+      if (dynamicParams.has(param)) {
+        dynamicParams.get(param).val = msg.val;
+      }
     } else {
       logTerminal('ack-err', `[ACK 错误] ❌ ${msg.error_msg}`);
       updateAckBadge(param, 'ack-error', `失败: ${msg.error_msg}`);
@@ -731,8 +751,107 @@
 
   // ================= 动态自注册参数生成 ($GET:ALL) =================
 
+  // 记录每轮连接首次从固件读到的初始参数值 (或手动刷新基准快照)，供“一键恢复初始参数”使用
+  const initialParamValues = new Map();
+  // 动态前缀分组容器: prefix -> { wrap, header, arrow, countEl, body, collapsed, names: Set }
+  const dynamicGroups = new Map();
+
+  function _paramLog(type, text) {
+    if (typeof logTerminal === 'function') logTerminal(type, text);
+  }
+
+  /** 按每行 <= 180 字节自动分块发送 $SET:...，避免 20+ 路 LQR/PID 批量下发超出 MCU RTT_RX_BUFFER_SIZE (256B) */
+  function sendBatchParamUpdates(pairs) {
+    if (!Array.isArray(pairs) || pairs.length === 0) return 0;
+    const MAX_LINE = 180;
+    let batch = [];
+    let batchLen = 5; // "$SET:"
+    let sentLines = 0;
+    const flush = () => {
+      if (batch.length === 0) return;
+      sendRttCommand(`$SET:${batch.join(',')}`);
+      sentLines++;
+      batch = [];
+      batchLen = 5;
+    };
+    for (const p of pairs) {
+      const s = String(p);
+      const addLen = (batch.length ? 1 : 0) + s.length;
+      if (batch.length > 0 && batchLen + addLen > MAX_LINE) {
+        flush();
+      }
+      batch.push(s);
+      batchLen += (batch.length > 1 ? 1 : 0) + s.length;
+    }
+    flush();
+    return sentLines;
+  }
+
+  /** 提取参数名所属的前缀分组名 (如 lqr_k[0] -> lqr_k, chassis.vx_kp -> chassis, leg_kp -> leg) */
+  function extractParamGroupPrefix(name) {
+    const s = String(name || '').trim();
+    if (!/^[A-Za-z_]/.test(s)) return '';
+    const mStructArr = s.match(/^([A-Za-z_]\w*)\s*(?:\[|\.)/);
+    if (mStructArr) return mStructArr[1];
+    const mUnder = s.match(/^([A-Za-z][A-Za-z0-9]*)_[A-Za-z0-9_]+$/);
+    if (mUnder) return mUnder[1];
+    return '';
+  }
+
+  function snapshotCurrentAsDefaults() {
+    let n = 0;
+    dynamicParams.forEach((meta, name) => {
+      const inp = document.getElementById(`input-${name}`);
+      const val = (inp && inp.value !== '') ? String(inp.value) : String(meta.val);
+      initialParamValues.set(name, val);
+      n++;
+    });
+    if (n > 0) {
+      _paramLog('system', `📌 已将当前 ${n} 项参数记录为新的基准快照，后续可随时点【恢复初始】回到此刻状态`);
+    } else {
+      _paramLog('ack-err', '⚠️ 当前尚无已同步的注册参数');
+    }
+    return n;
+  }
+
+  function resetParamsToDefaults(filterNames = null) {
+    if (initialParamValues.size === 0) {
+      _paramLog('ack-err', '⚠️ 尚无开机初始参数记录，请先连接单片机并同步参数列表');
+      return 0;
+    }
+    const allow = Array.isArray(filterNames) ? new Set(filterNames) : null;
+    const pairs = [];
+    initialParamValues.forEach((defVal, name) => {
+      if (allow && !allow.has(name)) return;
+      const inp = document.getElementById(`input-${name}`);
+      const slider = document.getElementById(`slider-${name}`);
+      const curVal = (inp && inp.value !== '') ? String(inp.value) : (dynamicParams.has(name) ? String(dynamicParams.get(name).val) : '');
+      const changed = (curVal === '') || (Number.isFinite(Number(curVal)) && Number.isFinite(Number(defVal))
+        ? Math.abs(Number(curVal) - Number(defVal)) > 1e-6
+        : curVal !== defVal);
+      if (!changed) return;
+      if (typeof syncInputValue === 'function') {
+        syncInputValue(name, String(defVal));
+      } else {
+        if (inp) inp.value = String(defVal);
+        if (slider) slider.value = String(defVal);
+      }
+      pairs.push(`${name}=${defVal}`);
+    });
+    if (pairs.length === 0) {
+      _paramLog('system', '✅ 所有目标参数均已与初始基准值一致，无需恢复');
+      return 0;
+    }
+    const chunks = sendBatchParamUpdates(pairs);
+    _paramLog('system', `↺ 已一键恢复 ${pairs.length} 项参数到初始基准值（分 ${chunks} 包安全下发）`);
+    return pairs.length;
+  }
+
   function handleParamMeta(meta) {
     dynamicParams.set(meta.name, meta);
+    if (!initialParamValues.has(meta.name)) {
+      initialParamValues.set(meta.name, String(meta.val));
+    }
     els.dynamicCount.textContent = `已同步 ${dynamicParams.size} 项`;
 
     // 如果是已知参数，直接更新 UI
@@ -755,8 +874,60 @@
 
   // v3.1 安全修复: 旧实现用 innerHTML 拼接固件上报的 name/min/max/val, 且每收到一条 param_meta 就整体重建
   // (N 个参数 → O(N²) 次 DOM 重建, 正在拖动的动态滑动条会被打断)。改为 textContent 构建 + 按参数名增量更新。
+  // v1.2 增强: 同前缀 >= 2 项参数自动聚合为可折叠 .param-group (如轮腿 lqr_k[0..11] / chassis.kp/ki/kd)，
+  // 单项独立参数保持原有扁平 .param-row 结构且节点复用不打断拖动。
   const dynamicRows = new Map();   // name -> { row, slider, input, badge }
   const DYNAMIC_KNOWN_KEYS = ['pid_kp', 'pid_ki', 'pid_kd', 'target_speed', 'max_current', 'work_mode', 'motor_en'];
+
+  function _detachNode(node) {
+    if (!node || !node.parentNode) return;
+    const p = node.parentNode;
+    if (typeof p.removeChild === 'function') {
+      p.removeChild(node);
+    } else if (Array.isArray(p.children)) {
+      const idx = p.children.indexOf(node);
+      if (idx >= 0) p.children.splice(idx, 1);
+      node.parentNode = null;
+    }
+  }
+
+  function ensureDynamicGroup(prefix) {
+    if (dynamicGroups.has(prefix)) return dynamicGroups.get(prefix);
+    const mk = (tag, cls, text) => {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text !== undefined) el.textContent = text;
+      return el;
+    };
+    const wrap = mk('div', 'param-group');
+    const header = mk('div', 'param-group-header');
+    const titleBox = mk('span', 'param-group-title');
+    const arrow = mk('span', 'param-group-arrow', '▾');
+    const nameEl = mk('span', '', prefix);
+    const countEl = mk('span', 'param-group-count', '(0 项)');
+    titleBox.append(arrow, nameEl, countEl);
+    const btnResetGroup = mk('button', 'btn btn-xs btn-secondary', '↺ 恢复本组');
+    btnResetGroup.title = `仅将 ${prefix} 组内参数恢复为初始值`;
+    const body = mk('div', 'param-group-body');
+    header.append(titleBox, btnResetGroup);
+    wrap.append(header, body);
+    const grp = { wrap, header, arrow, countEl, body, collapsed: false, names: new Set() };
+
+    header.addEventListener('click', (ev) => {
+      if (ev && ev.target === btnResetGroup) return;
+      grp.collapsed = !grp.collapsed;
+      wrap.classList.toggle('collapsed', grp.collapsed);
+      arrow.textContent = grp.collapsed ? '▸' : '▾';
+    });
+    btnResetGroup.addEventListener('click', (ev) => {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      resetParamsToDefaults(Array.from(grp.names));
+    });
+
+    dynamicGroups.set(prefix, grp);
+    els.dynamicContainer.appendChild(wrap);
+    return grp;
+  }
 
   function renderDynamicParams() {
     const unknowns = [];
@@ -775,13 +946,34 @@
       return;
     }
     if (!dynamicRows.size) els.dynamicContainer.textContent = '';
+
+    // 统计各前缀的参数数量: 只有同前缀 >= 2 项时才折叠分组，单项保持原有扁平节点
+    const prefixCounts = new Map();
     unknowns.forEach(meta => {
-      const ref = dynamicRows.get(meta.name);
-      if (ref) updateDynamicRow(ref, meta);
-      else {
-        const created = createDynamicRow(meta);
-        dynamicRows.set(meta.name, created);
-        els.dynamicContainer.appendChild(created.row);
+      const p = extractParamGroupPrefix(meta.name);
+      if (p) prefixCounts.set(p, (prefixCounts.get(p) || 0) + 1);
+    });
+
+    unknowns.forEach(meta => {
+      let ref = dynamicRows.get(meta.name);
+      if (ref) {
+        updateDynamicRow(ref, meta);
+      } else {
+        ref = createDynamicRow(meta);
+        dynamicRows.set(meta.name, ref);
+      }
+      const p = extractParamGroupPrefix(meta.name);
+      if (p && (prefixCounts.get(p) || 0) >= 2) {
+        const grp = ensureDynamicGroup(p);
+        grp.names.add(meta.name);
+        if (ref.row.parentNode !== grp.body) {
+          _detachNode(ref.row);
+          grp.body.appendChild(ref.row);
+        }
+        grp.countEl.textContent = `(${grp.names.size} 项)`;
+      } else if (ref.row.parentNode !== els.dynamicContainer) {
+        _detachNode(ref.row);
+        els.dynamicContainer.appendChild(ref.row);
       }
     });
   }
@@ -831,6 +1023,119 @@
     // 用户正在拖动 / 输入时不覆盖其操作
     if (document.activeElement !== ref.slider) ref.slider.value = num(meta.val);
     if (document.activeElement !== ref.input) ref.input.value = num(meta.val);
+  }
+
+  // ================= 参数固化导出 (.h 头文件 / JSON 配方) =================
+
+  function getParamsList() {
+    const out = [];
+    dynamicParams.forEach((meta, name) => {
+      const inp = document.getElementById(`input-${name}`);
+      const curVal = (inp && inp.value !== '') ? inp.value : meta.val;
+      out.push({
+        name: String(name),
+        val: curVal,
+        type_code: Number(meta.type_code) || 0,
+        min: meta.min,
+        max: meta.max
+      });
+    });
+    return out;
+  }
+
+  function triggerBlobDownload(filename, text, mime) {
+    // 1. 通知网关直接写入已绑定的 VS Code 工程目录 (Core/Inc/rtt_tuned_params.h 等)
+    sendJson({ type: 'save_workspace_file', filename, content: text });
+    // 2. 若运行在 VS Code Webview iframe 内, 同时通过 postMessage 交给扩展宿主直接落盘并弹窗
+    try {
+      if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'rtt_export_file', filename, content: text, mime }, '*');
+        return;
+      }
+    } catch (_) {}
+    // 3. 外部独立浏览器下触发标准文件下载
+    if (typeof document === 'undefined' || typeof Blob === 'undefined') return;
+    const blob = new Blob([text], { type: mime || 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportTunedCHeader() {
+    const list = getParamsList();
+    if (!list.length) {
+      logTerminal('ack-err', '⚠️ 当前尚无已同步的注册参数，请先连接单片机或点击【刷新全部】');
+      return '';
+    }
+    const gen = (window.RTTAnalysis && typeof window.RTTAnalysis.generateCHeader === 'function')
+      ? window.RTTAnalysis.generateCHeader(list)
+      : '';
+    if (!gen) return '';
+    triggerBlobDownload('rtt_tuned_params.h', gen, 'text/x-chdr;charset=utf-8');
+    logTerminal('system', `💾 已导出 C 头文件 rtt_tuned_params.h (共固化 ${list.length} 个参数，可直接 #include 并调用 RTT_APPLY_TUNED_PARAMS())`);
+    return gen;
+  }
+
+  function exportParamsJson() {
+    const list = getParamsList();
+    if (!list.length) {
+      logTerminal('ack-err', '⚠️ 当前尚无已同步的注册参数，无法导出配方');
+      return '';
+    }
+    const payload = JSON.stringify({
+      version: 1,
+      chip: els.targetChip ? els.targetChip.value : '',
+      timestamp: new Date().toISOString(),
+      params: list
+    }, null, 2);
+    triggerBlobDownload('rtt_params_recipe.json', payload, 'application/json;charset=utf-8');
+    logTerminal('system', `📤 已导出参数配方 rtt_params_recipe.json (共 ${list.length} 项)`);
+    return payload;
+  }
+
+  function setupParamPersistence() {
+    const btnSnap = document.getElementById('btn-snapshot-params');
+    const btnReset = document.getElementById('btn-reset-default-params');
+    const btnH = document.getElementById('btn-export-c-header');
+    const btnJ = document.getElementById('btn-export-param-json');
+    const inpJ = document.getElementById('input-import-param-json');
+    if (btnSnap) btnSnap.addEventListener('click', snapshotCurrentAsDefaults);
+    if (btnReset) btnReset.addEventListener('click', () => resetParamsToDefaults(null));
+    if (btnH) btnH.addEventListener('click', exportTunedCHeader);
+    if (btnJ) btnJ.addEventListener('click', exportParamsJson);
+    if (inpJ) {
+      inpJ.addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const obj = JSON.parse(String(reader.result));
+            const arr = Array.isArray(obj) ? obj : (Array.isArray(obj.params) ? obj.params : []);
+            const pairs = [];
+            arr.forEach(p => {
+              if (p && p.name && p.val !== undefined) {
+                syncInputValue(p.name, String(p.val));
+                pairs.push(`${p.name}=${p.val}`);
+              }
+            });
+            if (pairs.length) {
+              const chunks = sendBatchParamUpdates(pairs);
+              logTerminal('system', `📥 已导入参数配方 ${file.name} 并批量下发 ${pairs.length} 项参数（分 ${chunks} 包）`);
+            }
+          } catch (err) {
+            logTerminal('ack-err', `导入参数配方失败: ${err.message}`);
+          }
+        };
+        reader.readAsText(file);
+        e.target.value = '';
+      });
+    }
   }
 
   // ================= 实时波形绘制 =================
@@ -1275,7 +1580,7 @@
   };
 
   const wave = {
-    nch: 0, names: [], visible: [], valEls: [], nameEls: [], last: null,
+    nch: 0, names: [], wsNames: [], visible: [], valEls: [], nameEls: [], last: null,
     store: null, axis: null, capInfo: null,
     mode: 'live', view: null, lastView: null, undo: [], lastUndoTs: 0,
     fps: 0, displayRate: 0, rateJumpCount: 0, decim: 1, resync: 0, resyncBase: 0, sub: null,
@@ -1350,6 +1655,44 @@
     try { localStorage.setItem(WAVE_NAMES_KEY, JSON.stringify(wave.names)); } catch (e) { /* 隐私模式等 */ }
   }
 
+  // 自动从活动 STM32 工程 (@RTT_WAVE_CONFIG / RTT_SEND_JUSTFLOAT) 同步波形通道名称到示波器图例与数字看板
+  function applyWorkspaceWaveChannels(names) {
+    if (!Array.isArray(names)) return;
+    const clean = names.map((s, i) => String(s || '').trim().slice(0, 32) || `CH${i}`);
+    if (clean.length === 0) {
+      wave.wsNames = [];
+      return;
+    }
+    const prevWs = Array.isArray(wave.wsNames) ? wave.wsNames.slice() : [];
+    wave.wsNames = clean;
+    for (let i = 0; i < clean.length; i++) {
+      wave.names[i] = clean[i];
+    }
+    for (let i = clean.length; i < prevWs.length; i++) {
+      if (wave.names[i] === prevWs[i]) {
+        wave.names[i] = `CH${i}`;
+      }
+    }
+    if (wave.nch > 0 && wave.names.length > Math.max(wave.nch, clean.length)) {
+      wave.names.length = Math.max(wave.nch, clean.length);
+    } else if (wave.nch === 0) {
+      wave.names.length = clean.length;
+    }
+    saveWaveNames();
+    if (wave.nch > 0) {
+      rebuildWaveLegend();
+      if (Array.isArray(wave.last)) {
+        wave.valEls.forEach((el, i) => {
+          const v = wave.last[i];
+          el.textContent = (typeof v === 'number') ? Number(v.toPrecision(6)).toString() : 'NaN';
+        });
+        if (typeof pushCh1ToDashboard === 'function') pushCh1ToDashboard(wave.last, true);
+        if (typeof flushTelemetryRender === 'function') flushTelemetryRender();
+      }
+      if (wave.settingsOpen) buildWaveSettingsPanel();
+    }
+  }
+
   // 通道改名的唯一入口: Ch1 图例名称与看板磁贴标题的点击都走这里
   function renameWaveChannel(i) {
     if (!(i >= 0 && i < wave.nch)) return;
@@ -1358,7 +1701,7 @@
       wave.names[i]
     );
     if (v === null) return;
-    wave.names[i] = v.trim().slice(0, 24) || `CH${i}`;
+    wave.names[i] = v.trim().slice(0, 32) || `CH${i}`;
     if (wave.nameEls[i]) wave.nameEls[i].textContent = wave.names[i];
     saveWaveNames();
     syncCh1Keys();
@@ -1522,7 +1865,11 @@
     wave.nameEls = [];
     const saved = loadWaveNames();
     for (let i = 0; i < wave.nch; i++) {
-      if (wave.names[i] === undefined) wave.names[i] = (typeof saved[i] === 'string' && saved[i]) ? saved[i] : `CH${i}`;
+      if (wave.names[i] === undefined) {
+        wave.names[i] = (wave.wsNames && wave.wsNames[i])
+          ? wave.wsNames[i]
+          : ((typeof saved[i] === 'string' && saved[i]) ? saved[i] : `CH${i}`);
+      }
       if (wave.visible[i] === undefined) wave.visible[i] = true;
       const item = document.createElement('span');
       item.className = 'wave-legend-item' + (wave.visible[i] ? '' : ' wave-hidden');
@@ -2745,13 +3092,16 @@
     sendJson: sendJson,
     logTerminal: logTerminal,
     isConnected: () => isConnected,
+    getParams: getParamsList,
+    exportCHeader: exportTunedCHeader,
+    exportParamsJson: exportParamsJson,
     // kind: 'analysis' (默认: A-B 光标区间, 否则当前视图) | 'export' (A-B 区间, 否则全部历史)
     getCh1Snapshot: (kind) => getCh1Snapshot(kind),
     // v3.1 波形面板调试/自动化接口
     wave: {
       state: wave, clear: clearWave, clearAll: clearAllData, goLive, pause: toggleWavePause, undo: undoWaveView,
       setLayout: setWaveLayout, setCursor: setWaveCursor, exportCsv: exportWaveCsv, openSettings: toggleWaveSettings,
-      render: renderWaveFrame
+      setWorkspaceChannels: applyWorkspaceWaveChannels, render: renderWaveFrame
     }
   };
 
